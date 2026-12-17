@@ -1,0 +1,32 @@
+# Load tests
+
+The point of this directory is that **a k6 summary cannot prove anything**. It reports what the client saw. Overselling is a fact about the database, so every run ends with a ledger query.
+
+Scenarios are specified in `docs/adr/0010-load-test-acceptance.md`.
+
+| File | Scenario | Status |
+|---|---|---|
+| `k6/stampede.js` | 10k VUs vs 500 GA | run 2026-12-16, zero oversell; see `reports/2026-12-16-summary.md` |
+| `k6/admission-compare.js` | edge vs Django admission at 10k VUs (ADR-0001) | run 2026-12-16 |
+| `k6/payments-retry.js` | payments idempotency-key retry storm (ADR-0001) | run 2026-12-16 |
+| `k6/expiry.js` | hold expiry reclamation | PASS 2026-12-16 (200/200 expired, capacity restored) |
+| `k6/payment-kill.js` | kill payments mid-saga | PARTIAL 2026-12-16 (TTL safety net PASS; no compensation saga yet) |
+| `k6/redis-kill.js` | fail-closed on cache loss | PASS 2026-12-16 (380/380 HTTP 503, zero holds) |
+| `k6/fairness.js` | bot fleet vs honest client | PASS 2026-12-16 after edge Redis rate limit (bot 1.00× honest; shared instrument bucket) |
+
+## Running
+
+```powershell
+./run.ps1 -Scenario stampede
+```
+
+## Reporting
+
+Each run writes artifacts to `reports/`:
+
+- `last-stampede.json` — raw k6 metrics
+- `<timestamp>-stampede.txt` — ledger counts from Postgres
+
+Then hand-write `reports/<date>-summary.md` with the ADR-0010 table filled in, and link it from the root README. Numbers you cannot reproduce on documented hardware are worth less than no numbers.
+
+The 2026-12-16 ADR-0001 evidence run (stampede, inventory lock-wait, edge vs Django admission, payments retry storm) is in `reports/2026-12-16-summary.md`. The ADR-0010 scenarios 2–5 are in `reports/2026-12-16-adr0010-scenarios.md`. The Django comparison harness lives in `django_equivalent/` and is a benchmark, not a product service.

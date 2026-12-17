@@ -1,0 +1,139 @@
+name: ticketing-engine
+
+# Default `docker compose up -d` starts infrastructure only.
+# `docker compose --profile apps up -d` also starts the four services.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sro}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sro}
+      POSTGRES_DB: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sro} -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  nats:
+    image: nats:2-alpine
+    command: ["-js", "-m", "8222"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.57
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"   # UI
+      - "4317:4317"     # OTLP gRPC
+      - "4318:4318"     # OTLP HTTP
+
+  # ---------------------------------------------------------------- apps ---
+  # Implement each service before enabling. See services/*/README.md.
+
+  catalog:
+    profiles: ["apps"]
+    build: ./services/catalog
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-sro}:${POSTGRES_PASSWORD:-sro}@postgres:5432/catalog
+      NATS_URL: nats://nats:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+    ports:
+      - "8001:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_started
+
+  inventory:
+    profiles: ["apps"]
+    build: ./services/inventory
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/inventory
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-sro}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-sro}
+      REDIS_URL: redis://redis:6379
+      NATS_URL: nats://nats:4222
+      ADMISSION_TOKEN_SECRET: ${ADMISSION_TOKEN_SECRET:-dev-only-change-me}
+      HOLD_TTL_SECONDS: ${HOLD_TTL_SECONDS:-600}
+      INVENTORY_URL: http://inventory:8002
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+    ports:
+      - "8002:8002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  payments:
+    profiles: ["apps"]
+    build: ./services/payments
+    environment:
+      ConnectionStrings__Default: Host=postgres;Database=payments;Username=${POSTGRES_USER:-sro};Password=${POSTGRES_PASSWORD:-sro}
+      NATS_URL: nats://nats:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+    ports:
+      - "8003:8003"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  edge:
+    profiles: ["apps"]
+    build: ./services/edge
+    environment:
+      CATALOG_URL: http://catalog:8001
+      INVENTORY_URL: http://inventory:8002
+      PAYMENTS_URL: http://payments:8003
+      REDIS_URL: redis://redis:6379
+      ADMISSION_TOKEN_SECRET: ${ADMISSION_TOKEN_SECRET:-dev-only-change-me}
+      ADMISSION_TOKEN_TTL_SECONDS: ${ADMISSION_TOKEN_TTL_SECONDS:-300}
+      EDGE_RATE_LIMIT_PER_SECOND: ${EDGE_RATE_LIMIT_PER_SECOND:-1}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+      catalog:
+        condition: service_started
+      inventory:
+        condition: service_started
+      payments:
+        condition: service_started
+
+  web:
+    profiles: ["apps"]
+    build: ./apps/web
+    ports:
+      - "5173:80"
+    depends_on:
+      - edge
+
+volumes:
+  pgdata:
+  redisdata:

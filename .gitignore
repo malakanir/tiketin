@@ -1,0 +1,40 @@
+# env
+.env
+*.local
+
+# python / django
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.sqlite3
+staticfiles/
+
+# java / spring
+target/
+build/
+*.class
+.gradle/
+
+# dotnet
+bin/
+obj/
+*.user
+
+# go
+*.exe
+*.test
+*.out
+vendor/
+
+# node
+node_modules/
+dist/
+
+# tooling
+.idea/
+.vscode/
+.DS_Store
+*.log
+coverage/
+.freebuff

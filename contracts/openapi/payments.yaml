@@ -1,0 +1,113 @@
+openapi: 3.1.0
+info:
+  title: payments API
+  version: 0.1.0
+  description: >
+    Charges, refunds, promoter settlement and identity. Every mutating call is
+    idempotent and audited (ADR-0004, ADR-0008).
+servers:
+  - url: http://localhost:8003
+paths:
+  /charges:
+    post:
+      summary: Charge for a hold
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [holdId, accountId, amountMinor, currency]
+              properties:
+                holdId: { type: string }
+                accountId: { type: string }
+                amountMinor: { type: integer, description: Integer minor units, never float }
+                currency: { type: string, enum: [IDR, USD, EUR] }
+      responses:
+        '201': { description: Charged }
+        '402': { description: Declined }
+        '409': { description: Duplicate idempotency key with different payload }
+
+  /refunds:
+    post:
+      summary: Refund a charge
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [chargeId, reason]
+              properties:
+                chargeId: { type: string }
+                reason: { type: string }
+      responses:
+        '201': { description: Refunded }
+        '409': { description: Already refunded }
+
+  /promoters/{promoterId}/settlements:
+    get:
+      summary: Settlement report for a promoter
+      parameters:
+        - name: promoterId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: period
+          in: query
+          schema: { type: string, example: 2026-05 }
+      responses:
+        '200':
+          description: Settlement
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  promoterId: { type: string }
+                  grossMinor: { type: integer }
+                  feesMinor: { type: integer }
+                  netMinor: { type: integer }
+                  currency: { type: string }
+
+  /audit/{resourceId}:
+    get:
+      summary: Audit trail for a resource
+      description: Every read of a private object writes here (ADR-0008, control 4).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: resourceId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Audit rows
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    at: { type: string, format: date-time }
+                    actorId: { type: string }
+                    action: { type: string }
+                    outcome: { type: string }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT

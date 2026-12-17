@@ -1,0 +1,139 @@
+openapi: 3.1.0
+info:
+  title: inventory API
+  version: 0.1.0
+  description: >
+    Seat holds and allocation ledger. This service is the authority on whether a
+    seat may be sold. Redis decides fast; this ledger decides truth (ADR-0003).
+servers:
+  - url: http://localhost:8002
+paths:
+  /events/{eventId}/availability:
+    get:
+      summary: Remaining capacity per section
+      parameters:
+        - $ref: '#/components/parameters/EventId'
+      responses:
+        '200':
+          description: Capacity snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  eventId: { type: string }
+                  sections:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        sectionId: { type: string }
+                        capacity: { type: integer }
+                        sold: { type: integer }
+                        held: { type: integer }
+                        available: { type: integer }
+        '404': { description: Unknown event }
+
+  /events/{eventId}/holds:
+    post:
+      summary: Acquire a hold on one or more seats / GA units
+      description: >
+        Idempotent on Idempotency-Key. Fails closed if the inventory cache is
+        unavailable (ADR-0003). Returns 409 when capacity is gone.
+      parameters:
+        - $ref: '#/components/parameters/EventId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accountId, sectionId, quantity]
+              properties:
+                accountId: { type: string }
+                sectionId: { type: string }
+                quantity: { type: integer, minimum: 1, maximum: 4 }
+                seatIds:
+                  type: array
+                  items: { type: string }
+                  description: Omit for general admission
+      responses:
+        '201':
+          description: Hold created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Hold'
+        '409':
+          description: Not enough capacity
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: Purchase limit exceeded (ADR-0007)
+        '429':
+          description: No valid admission token (ADR-0006)
+        '503':
+          description: Inventory cache unavailable — fail closed
+
+  /holds/{holdId}/confirm:
+    post:
+      summary: Confirm a hold after successful payment
+      parameters:
+        - $ref: '#/components/parameters/HoldId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Hold converted to SOLD
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Hold' }
+        '409': { description: Hold expired or already consumed }
+        '410': { description: Hold expired }
+
+  /holds/{holdId}/release:
+    post:
+      summary: Release a hold (buyer cancel or payment failure)
+      parameters:
+        - $ref: '#/components/parameters/HoldId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204': { description: Released }
+        '409': { description: Already sold }
+
+components:
+  parameters:
+    EventId:
+      name: eventId
+      in: path
+      required: true
+      schema: { type: string }
+    HoldId:
+      name: holdId
+      in: path
+      required: true
+      schema: { type: string }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string }
+  schemas:
+    Hold:
+      type: object
+      properties:
+        holdId: { type: string }
+        state:
+          type: string
+          enum: [HELD, SOLD, RELEASED, EXPIRED]
+        eventId: { type: string }
+        sectionId: { type: string }
+        quantity: { type: integer }
+        expiresAt: { type: string, format: date-time }
+    Error:
+      type: object
+      properties:
+        code: { type: string }
+        message: { type: string }
+        traceId: { type: string }

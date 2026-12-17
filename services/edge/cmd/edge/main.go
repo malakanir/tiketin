@@ -1,0 +1,196 @@
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v2/middleware/logger"
+	"github.com/gofiber/fiber/v2/middleware/recover"
+
+	"github.com/ticketing-engine/edge/internal/admission"
+	"github.com/ticketing-engine/edge/internal/proxy"
+	"github.com/ticketing-engine/edge/internal/ratelimit"
+	"github.com/ticketing-engine/edge/internal/trace"
+)
+
+func main() {
+	listen := env("EDGE_ADDR", ":8000")
+	secret := []byte(env("ADMISSION_TOKEN_SECRET", "dev-only-change-me"))
+	ttl := admission.ParseTTL(os.Getenv("ADMISSION_TOKEN_TTL_SECONDS"))
+	catalogURL := strings.TrimRight(env("CATALOG_URL", "http://localhost:8001"), "/")
+	inventoryURL := strings.TrimRight(env("INVENTORY_URL", "http://localhost:8002"), "/")
+	paymentsURL := strings.TrimRight(env("PAYMENTS_URL", "http://localhost:8003"), "/")
+	redisURL := env("REDIS_URL", "redis://localhost:6379")
+	rateLimit, err := strconv.ParseInt(env("EDGE_RATE_LIMIT_PER_SECOND", "1"), 10, 64)
+	if err != nil || rateLimit < 1 {
+		log.Fatalf("invalid EDGE_RATE_LIMIT_PER_SECOND: %q", os.Getenv("EDGE_RATE_LIMIT_PER_SECOND"))
+	}
+	limiter, err := ratelimit.New(redisURL, rateLimit, time.Second)
+	if err != nil {
+		log.Fatalf("rate limiter: %v", err)
+	}
+	defer limiter.Close()
+
+	app := fiber.New(fiber.Config{
+		AppName:               "edge",
+		DisableStartupMessage: true,
+		ErrorHandler: func(c *fiber.Ctx, err error) error {
+			code := fiber.StatusInternalServerError
+			if e, ok := err.(*fiber.Error); ok {
+				code = e.Code
+			}
+			traceID, _ := c.Locals("traceId").(string)
+			return c.Status(code).JSON(fiber.Map{
+				"code":    "internal_error",
+				"message": "unexpected edge error",
+				"traceId": traceID,
+			})
+		},
+	})
+
+	app.Use(recover.New())
+	app.Use(logger.New(logger.Config{Format: `{"service":"edge","level":"info","trace_id":"${locals:traceId}","method":"${method}","path":"${path}","status":${status},"latency_ms":${latency}}` + "\n"}))
+	app.Use(func(c *fiber.Ctx) error {
+		traceID, traceparent := trace.Ensure(c.Get("traceparent"))
+		c.Locals("traceId", traceID)
+		c.Locals("traceparent", traceparent)
+		err := c.Next()
+		c.Set("X-Trace-Id", traceID)
+		return err
+	})
+
+	app.Get("/health/live", func(c *fiber.Ctx) error {
+		return c.JSON(fiber.Map{"status": "ok", "service": "edge"})
+	})
+	app.Get("/health/ready", func(c *fiber.Ctx) error {
+		if err := limiter.Ping(c.UserContext()); err != nil {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"status": "unavailable", "redis": "down", "service": "edge"})
+		}
+		return c.JSON(fiber.Map{"status": "ok", "service": "edge"})
+	})
+
+	admissionHandler := func(c *fiber.Ctx) error {
+		eventID := c.Query("eventId")
+		if eventID == "" {
+			eventID = c.Query("event_id")
+		}
+		if eventID == "" {
+			return writeError(c, fiber.StatusBadRequest, "bad_request", "eventId query parameter is required")
+		}
+		accountID := c.Get("X-Account-Id")
+		if accountID == "" {
+			accountID = c.Query("accountId")
+		}
+		if accountID == "" {
+			accountID = "anonymous"
+		}
+		token, claims, err := admission.Issue(secret, eventID, accountID, time.Now(), ttl)
+		if err != nil {
+			return writeError(c, fiber.StatusInternalServerError, "internal_error", "could not issue admission token")
+		}
+		return c.JSON(fiber.Map{
+			"token":     token,
+			"eventId":   claims.EventID,
+			"band":      claims.Band,
+			"expiresAt": time.Unix(claims.Exp, 0).UTC().Format(time.RFC3339),
+		})
+	}
+	app.Get("/admission", admissionHandler)
+	app.Post("/admission", admissionHandler)
+
+	catalogProxy := proxy.New(func(path, query string) string {
+		url := catalogURL + path
+		if query != "" {
+			url += "?" + query
+		}
+		return url
+	})
+
+	app.All("/catalog", func(c *fiber.Ctx) error {
+		return catalogProxy.Forward(c, "/")
+	})
+	app.All("/catalog/*", func(c *fiber.Ctx) error {
+		upstream := "/" + strings.TrimPrefix(c.Params("*"), "/")
+		return catalogProxy.Forward(c, upstream)
+	})
+
+	inventoryProxy := proxy.New(func(path, query string) string {
+		url := inventoryURL + path
+		if query != "" {
+			url += "?" + query
+		}
+		return url
+	})
+	// Hold acquisition is rate-limited per account and, when the caller sends
+	// X-Payment-Instrument, per shared payment instrument (ADR-0006, ADR-0007).
+	app.Post("/inventory/events/:eventId/holds", func(c *fiber.Ctx) error {
+		var body struct {
+			AccountID string `json:"accountId"`
+		}
+		_ = json.Unmarshal(c.Body(), &body)
+		accountID := c.Get("X-Account-Id")
+		if accountID == "" {
+			accountID = body.AccountID
+		}
+		if accountID != "" {
+			allowed, err := limiter.Allow(c.UserContext(), c.Params("eventId"), accountID, c.Get("X-Payment-Instrument"))
+			if err != nil {
+				return writeError(c, fiber.StatusServiceUnavailable, "rate_limiter_unavailable", "rate limiter unavailable")
+			}
+			if !allowed {
+				c.Set("Retry-After", "1")
+				return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{
+					"code":    "rate_limited",
+					"message": "too many hold requests for this account",
+					"traceId": c.Locals("traceId"),
+				})
+			}
+		}
+		return inventoryProxy.Forward(c, "/events/"+c.Params("eventId")+"/holds")
+	})
+	app.All("/inventory", func(c *fiber.Ctx) error {
+		return inventoryProxy.Forward(c, "/")
+	})
+	app.All("/inventory/*", func(c *fiber.Ctx) error {
+		return inventoryProxy.Forward(c, "/"+strings.TrimPrefix(c.Params("*"), "/"))
+	})
+
+	paymentsProxy := proxy.New(func(path, query string) string {
+		url := paymentsURL + path
+		if query != "" {
+			url += "?" + query
+		}
+		return url
+	})
+	app.All("/payments", func(c *fiber.Ctx) error {
+		return paymentsProxy.Forward(c, "/")
+	})
+	app.All("/payments/*", func(c *fiber.Ctx) error {
+		return paymentsProxy.Forward(c, "/"+strings.TrimPrefix(c.Params("*"), "/"))
+	})
+
+	if err := app.Listen(listen); err != nil {
+		log.Fatalf("edge listen %s: %v", listen, err)
+	}
+}
+
+func writeError(c *fiber.Ctx, status int, code, message string) error {
+	traceID, _ := c.Locals("traceId").(string)
+	return c.Status(status).JSON(fiber.Map{
+		"code":    code,
+		"message": message,
+		"traceId": traceID,
+	})
+}
+
+func env(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
+}

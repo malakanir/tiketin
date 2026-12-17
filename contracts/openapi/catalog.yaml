@@ -1,0 +1,112 @@
+openapi: 3.1.0
+info:
+  title: catalog API
+  version: 0.1.0
+  description: >
+    Events, artists, venues, sections and promoter back-office. Read-heavy and
+    cacheable; staleness of minutes is acceptable (ADR-0001).
+servers:
+  - url: http://localhost:8001
+paths:
+  /events:
+    get:
+      summary: List published events
+      parameters:
+        - name: city
+          in: query
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+      responses:
+        '200':
+          description: Events
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Event' }
+
+  /events/{eventId}:
+    get:
+      summary: Event detail with sections
+      description: >
+        Draft (unpublished) events return 404 to unauthenticated callers, never
+        403, and are not enumerable (ADR-0008).
+      parameters:
+        - name: eventId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Event
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Event' }
+        '404': { description: Not found or not published }
+
+  /promoter/events:
+    post:
+      summary: Create a draft event (promoter only)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EventDraft' }
+      responses:
+        '201': { description: Draft created }
+
+  /promoter/events/{eventId}/publish:
+    post:
+      summary: Publish an event and open its on-sale window
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: eventId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '202': { description: Publish accepted, on-sale scheduled }
+        '409': { description: Not in a publishable state }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    Event:
+      type: object
+      properties:
+        id: { type: string }
+        title: { type: string }
+        artistId: { type: string }
+        venueId: { type: string }
+        startsAt: { type: string, format: date-time }
+        onSaleAt: { type: string, format: date-time }
+        state:
+          type: string
+          enum: [DRAFT, SCHEDULED, ON_SALE, SOLD_OUT, CLOSED]
+        sections:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              name: { type: string }
+              mode:
+                type: string
+                enum: [GA, ASSIGNED]
+              capacity: { type: integer }
+    EventDraft:
+      type: object
+      required: [title, venueId, startsAt, onSaleAt]
+      properties:
+        title: { type: string }
+        artistId: { type: string }
+        venueId: { type: string }
+        startsAt: { type: string, format: date-time }
+        onSaleAt: { type: string, format: date-time }
