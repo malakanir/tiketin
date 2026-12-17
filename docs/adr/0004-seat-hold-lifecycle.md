@@ -44,6 +44,12 @@ Rules:
 - Property test: for a random sequence of acquire/confirm/expire/release, `sum(capacity consumed) == sold + held` at every step.
 - Metric `holds_expired_total / holds_created_total` — a healthy on-sale should be well under 40%; if it is 90%, the TTL is too short or checkout is broken.
 
+### Recorded run — 2026-12-17
+
+- **Active compensation (rule 4) implemented in `payments`.** After a charge commits, the charge handler calls `inventory` with the same trace context: `POST /holds/{holdId}/confirm` (idempotency key `charge-confirm-{chargeId}`) on success, `POST /holds/{holdId}/release` (`charge-release-{chargeId}`) on decline. Calls retry on transport/5xx up to 3 times; any 2xx/4xx answer is final. Both endpoints are idempotent, so a late confirm after a TTL expiry cannot resurrect an `EXPIRED` hold.
+- Verified by `node loadtest/verify-tracing.mjs`: a 402 decline releases the hold before the response returns (ledger `held=0 available=1 sold=0`) and the release span is a child of the payments client span in the same Jaeger trace.
+- The TTL sweeper remains the safety net for a `payments` process crash between charge commit and the inventory call (the in-request saga call disappears with the process); a durable outbox-driven compensation relay is not built yet.
+
 ## References
 
 - ADR-0003, ADR-0005 (outbox transport)

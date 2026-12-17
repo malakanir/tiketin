@@ -74,7 +74,7 @@ Report: [`loadtest/reports/2026-12-16-adr0010-scenarios.md`](../../loadtest/repo
 
 - Scenario 1 (stampede): zero oversell (`capacity=500, held=500`, 0 errors), but p99 16.78 s misses the 800 ms threshold on the test laptop — see `2026-12-16-summary.md`.
 - Scenario 2 (expiry): PASS — 200/200 holds expired, capacity restored.
-- Scenario 3 (payment kill): PARTIAL — TTL sweeper left 0 HELD rows and restored capacity; no active compensation saga exists yet.
+- Scenario 3 (payment kill): PARTIAL — TTL sweeper left 0 HELD rows and restored capacity; no active compensation saga existed at the time. Active compensation (charge decline → inventory release in the same trace) was added 2026-12-17 and verified by `verify-tracing.mjs`; a crash between charge commit and the inventory call still falls back to the TTL sweeper.
 - Scenario 4 (Redis loss): PASS after fixing Lettuce timeout — 380/380 requests returned 503, zero holds created.
 - Scenario 5 (fairness): PASS after adding Redis rate limiting in edge (per account and per shared `X-Payment-Instrument`); re-run gave 15 bot holds vs 15 honest holds (1.00×). The first run without limits was 93.7× (FAIL).
 

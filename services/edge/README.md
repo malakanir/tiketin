@@ -15,7 +15,11 @@ Minimal edge for local development: admission tokens and proxies to catalog, inv
 | `ANY /inventory/*` | Proxies to `INVENTORY_URL` with the `/inventory` prefix stripped. Inventory verifies the `X-Admission-Token` header. |
 | `ANY /payments/*` | Proxies to `PAYMENTS_URL` with the `/payments` prefix stripped. |
 
-Environment: `EDGE_ADDR` (default `:8000`), `CATALOG_URL` (default `http://localhost:8001`), `INVENTORY_URL` (default `http://localhost:8002`), `PAYMENTS_URL` (default `http://localhost:8003`), `REDIS_URL` (default `redis://localhost:6379`), `EDGE_RATE_LIMIT_PER_SECOND` (default `1`), `AVAILABILITY_POLL_MS` (default `2000`), `ADMISSION_TOKEN_SECRET`, `ADMISSION_TOKEN_TTL_SECONDS`.
+Environment: `EDGE_ADDR` (default `:8000`), `CATALOG_URL` (default `http://localhost:8001`), `INVENTORY_URL` (default `http://localhost:8002`), `PAYMENTS_URL` (default `http://localhost:8003`), `REDIS_URL` (default `redis://localhost:6379`), `EDGE_RATE_LIMIT_PER_SECOND` (default `1`), `AVAILABILITY_POLL_MS` (default `2000`), `ADMISSION_TOKEN_SECRET`, `ADMISSION_TOKEN_TTL_SECONDS`, `OTEL_EXPORTER_OTLP_ENDPOINT` (e.g. `http://jaeger:4318`; when unset, spans are created and trace context still propagates but nothing is exported).
+
+## Tracing
+
+`internal/telemetry` installs the W3C propagator and an OTel `TracerProvider` (service name `edge`, always-sample, batched OTLP/HTTP exporter to `$OTEL_EXPORTER_OTLP_ENDPOINT/v1/traces`). The request middleware starts a server span (`<METHOD> <low-cardinality route>`, e.g. `GET /catalog/events/:id`) from the incoming `traceparent`, stores the trace id in `Locals("traceId")` for the JSON request log and the `X-Trace-Id` response header, and puts the span context on the Fiber user context. `internal/proxy` uses an `otelhttp` transport, so every proxied call gets a child client span and re-injects `traceparent`; the upstream's own `X-Trace-Id` is not copied back (edge owns that header). Health probes and `/ws/*` skip spans but still produce a trace id. Admission spans carry `event_id` and `account_id`.
 
 ## Deliberately not built yet
 

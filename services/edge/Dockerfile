@@ -1,6 +1,5 @@
-# Go Fiber — scaffolding not yet created.
-# Generate with: go mod init github.com/<you>/ticketing-engine/edge
-FROM golang:1.23-alpine AS build
+# Go 1.26+ is required by the OpenTelemetry Go SDK version used here.
+FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

@@ -2,6 +2,7 @@ package com.ticketing.inventory;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.opentelemetry.api.trace.Span;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -92,6 +93,7 @@ public class InventoryController {
     @GetMapping("/events/{eventId}/availability")
     public ResponseEntity<?> availability(@PathVariable String eventId,
                                           @RequestAttribute(value = "traceId", required = false) String traceId) {
+        Span.current().setAttribute("event_id", eventId);
         List<Map<String, Object>> sections = jdbc.query(
                 "SELECT section_id, capacity, sold, held FROM section_capacity WHERE event_id = ? ORDER BY section_id",
                 (rs, n) -> {
@@ -129,6 +131,9 @@ public class InventoryController {
         if (!claims.accountId().equals(req.accountId())) {
             return error(429, "admission_required", "token belongs to another account", traceId);
         }
+        Span.current()
+                .setAttribute("event_id", eventId)
+                .setAttribute("account_id", req.accountId());
 
         String hash = AdmissionToken.requestHash(eventId, req.accountId(), req.sectionId(),
                 String.valueOf(req.quantity()), req.seatIds() == null ? "" : String.join(",", req.seatIds()));
@@ -149,6 +154,7 @@ public class InventoryController {
         if (capacity == null) return error(404, "not_found", "unknown event or section", traceId);
 
         UUID holdId = Uuid7.next();
+        Span.current().setAttribute("hold_id", holdId.toString());
         Instant expiresAt = Instant.now().plusSeconds(holdTtlSeconds);
 
         Long redisResult;
@@ -228,6 +234,7 @@ public class InventoryController {
                                      @RequestHeader(value = "Idempotency-Key", required = false) String idemKey,
                                      @RequestAttribute(value = "traceId", required = false) String traceId) {
         if (idemKey == null || idemKey.isBlank()) return error(400, "bad_request", "Idempotency-Key is required", traceId);
+        Span.current().setAttribute("hold_id", holdId.toString());
         return tx.execute(status -> {
             List<Map<String, Object>> rows = jdbc.query(
                     "SELECT hold_id, event_id, section_id, account_id, quantity, state, expires_at FROM holds WHERE hold_id = ? FOR UPDATE",
@@ -281,6 +288,7 @@ public class InventoryController {
                                      @RequestHeader(value = "Idempotency-Key", required = false) String idemKey,
                                      @RequestAttribute(value = "traceId", required = false) String traceId) {
         if (idemKey == null || idemKey.isBlank()) return error(400, "bad_request", "Idempotency-Key is required", traceId);
+        Span.current().setAttribute("hold_id", holdId.toString());
         String outcome = tx.execute(status -> {
             List<Map<String, Object>> rows = jdbc.query(
                     "SELECT event_id, section_id, quantity, state FROM holds WHERE hold_id = ? FOR UPDATE",

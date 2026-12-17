@@ -11,6 +11,7 @@ from .errors import Conflict
 from .models import Event, InvalidTransition
 from .outbox import publish_event
 from .serializers import EventDraftSerializer, EventSerializer
+from .trace import set_business_attributes
 
 
 class PublicEventViewSet(viewsets.ReadOnlyModelViewSet):
@@ -27,6 +28,10 @@ class PublicEventViewSet(viewsets.ReadOnlyModelViewSet):
             .prefetch_related("sections")
         )
 
+    def retrieve(self, request, *args, **kwargs):
+        set_business_attributes(event_id=kwargs.get("pk"))
+        return super().retrieve(request, *args, **kwargs)
+
 
 class PromoterEventViewSet(mixins.CreateModelMixin, viewsets.GenericViewSet):
     authentication_classes = [PromoterKeyAuthentication]
@@ -41,11 +46,13 @@ class PromoterEventViewSet(mixins.CreateModelMixin, viewsets.GenericViewSet):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         event = serializer.save()
+        set_business_attributes(event_id=event.id)
         return Response(EventSerializer(event).data, status=201)
 
     @action(detail=True, methods=["post"], url_path="publish")
     def publish(self, request, id=None):
         event = self.get_object()
+        set_business_attributes(event_id=event.id)
         try:
             publish_event(event)
         except InvalidTransition as exc:

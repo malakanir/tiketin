@@ -127,13 +127,14 @@ These are non-negotiable. A change that weakens one of these needs a new ADR tha
 | ADR-0001 … 0011 | written |
 | API contracts (3 OpenAPI + event catalog) | written |
 | Infrastructure (compose, per-service databases) | validated with `docker compose config`; full stack (infra + four services + web) starts and passes the smoke test |
-| `catalog` (Django) | **implemented, 38 tests passing, smoke-tested over HTTP** in its container (migrations run in `entrypoint.sh`; image on Python 3.14 for stdlib `uuid.uuid7()`) |
+| `catalog` (Django) | **implemented, 38 tests passing, smoke-tested over HTTP** in its container (migrations run in `entrypoint.sh`; image on Python 3.14 for stdlib `uuid.uuid7()`); OpenTelemetry server spans exported via OTLP/HTTP, `event_id` attribute set |
 | `apps/web` (React) | implemented, typechecks and builds; admission call wired to `POST /admission` |
-| `inventory` (Spring) | **implemented minimal** (holds/confirm/release/expiry, Redis Lua + Postgres ledger, outbox, admission verify); Docker image built, smoke-tested, load-tested |
-| `payments` (ASP.NET Core) | **implemented minimal** (charges/refunds/settlements, idempotency store, audit, outbox); Docker image built, smoke-tested, retry-storm tested |
-| `edge` (Go) | **implemented minimal** (health, admission, proxies to catalog/inventory/payments, trace, `/ws/availability` fan-out with one poller per event); `go test ./...` passes |
-| Load test evidence | ADR-0001 evidence in `loadtest/reports/2026-12-16-summary.md`; ADR-0010 scenarios 2–5 in `loadtest/reports/2026-12-16-adr0010-scenarios.md` (2 PASS, 3 partial/TTL only, 4 PASS, 5 PASS after edge Redis rate limiting) |
+| `inventory` (Spring) | **implemented minimal** (holds/confirm/release/expiry, Redis Lua + Postgres ledger, outbox, admission verify); Docker image built, smoke-tested, load-tested; Micrometer→OTel spans exported via OTLP/HTTP |
+| `payments` (ASP.NET Core) | **implemented minimal** (charges/refunds/settlements, idempotency store, audit, outbox); Docker image built, smoke-tested, retry-storm tested; OpenTelemetry ASP.NET Core + HttpClient spans; drives the hold saga (auto-confirm on success, compensating release on decline, same trace context) |
+| `edge` (Go) | **implemented minimal** (health, admission, proxies to catalog/inventory/payments, trace context, `/ws/availability` fan-out with one poller per event); OpenTelemetry server spans + `otelhttp` client spans exported via OTLP/HTTP; `go test ./...` passes |
+| Load test evidence | ADR-0001 evidence in `loadtest/reports/2026-12-16-summary.md`; ADR-0010 scenarios 2–5 in `loadtest/reports/2026-12-16-adr0010-scenarios.md` (2 PASS, 3 partial/TTL only + active compensation added 2026-12-17, 4 PASS, 5 PASS after edge Redis rate limiting) |
 | End-to-end smoke test | `loadtest/smoke-e2e.mjs` against the composed stack: 29/29 checks passing (2026-12-17), including WS fan-out |
+| Tracing evidence | `loadtest/verify-tracing.mjs` against Jaeger: 23/23 checks passing (2026-12-17) — one booking trace with 4 services / 21 spans / no broken parent links / `event_id`+`hold_id` attributes; declined charge shows the compensating release in the same trace |
 
 ## Definition of done
 

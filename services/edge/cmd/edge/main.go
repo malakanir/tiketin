@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -12,15 +14,30 @@ import (
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/logger"
 	"github.com/gofiber/fiber/v2/middleware/recover"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"github.com/ticketing-engine/edge/internal/admission"
 	"github.com/ticketing-engine/edge/internal/availability"
 	"github.com/ticketing-engine/edge/internal/proxy"
 	"github.com/ticketing-engine/edge/internal/ratelimit"
+	"github.com/ticketing-engine/edge/internal/telemetry"
 	"github.com/ticketing-engine/edge/internal/trace"
 )
 
 func main() {
+	shutdown, err := telemetry.Setup(context.Background(), "edge", os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
+	if err != nil {
+		log.Fatalf("telemetry: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = shutdown(ctx)
+	}()
+
 	listen := env("EDGE_ADDR", ":8000")
 	secret := []byte(env("ADMISSION_TOKEN_SECRET", "dev-only-change-me"))
 	ttl := admission.ParseTTL(os.Getenv("ADMISSION_TOKEN_TTL_SECONDS"))
@@ -63,12 +80,44 @@ func main() {
 
 	app.Use(recover.New())
 	app.Use(logger.New(logger.Config{Format: `{"service":"edge","level":"info","trace_id":"${locals:traceId}","method":"${method}","path":"${path}","status":${status},"latency_ms":${latency}}` + "\n"}))
+	tracer := otel.Tracer("github.com/ticketing-engine/edge")
 	app.Use(func(c *fiber.Ctx) error {
-		traceID, traceparent := trace.Ensure(c.Get("traceparent"))
+		path := c.Path()
+		// Health probes and long-lived WebSocket connections do not get spans
+		// (a WS span would stay open for the whole connection). They still get
+		// a trace id for logs and X-Trace-Id.
+		if path == "/health/live" || path == "/health/ready" || strings.HasPrefix(path, "/ws/") {
+			traceID, _ := trace.Ensure(c.Get("traceparent"))
+			c.Locals("traceId", traceID)
+			c.Set("X-Trace-Id", traceID)
+			return c.Next()
+		}
+
+		ctx := otel.GetTextMapPropagator().Extract(c.UserContext(), headerCarrier{c})
+		ctx, span := tracer.Start(ctx, c.Method()+" "+routeName(c),
+			oteltrace.WithSpanKind(oteltrace.SpanKindServer),
+			oteltrace.WithAttributes(
+				attribute.String("http.request.method", c.Method()),
+				attribute.String("url.path", path),
+			),
+		)
+		defer span.End()
+
+		traceID := span.SpanContext().TraceID().String()
 		c.Locals("traceId", traceID)
-		c.Locals("traceparent", traceparent)
-		err := c.Next()
+		c.Locals("otelCtx", ctx)
+		c.SetUserContext(ctx)
 		c.Set("X-Trace-Id", traceID)
+
+		err := c.Next()
+		status := c.Response().StatusCode()
+		span.SetAttributes(attribute.Int("http.response.status_code", status))
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		} else if status >= 500 {
+			span.SetStatus(codes.Error, "server error")
+		}
 		return err
 	})
 
@@ -101,6 +150,11 @@ func main() {
 		if err != nil {
 			return writeError(c, fiber.StatusInternalServerError, "internal_error", "could not issue admission token")
 		}
+		oteltrace.SpanFromContext(c.UserContext()).SetAttributes(
+			attribute.String("event_id", eventID),
+			attribute.String("account_id", accountID),
+			attribute.Int64("admission.band", claims.Band),
+		)
 		return c.JSON(fiber.Map{
 			"token":     token,
 			"eventId":   claims.EventID,
@@ -240,6 +294,34 @@ func main() {
 	if err := app.Listen(listen); err != nil {
 		log.Fatalf("edge listen %s: %v", listen, err)
 	}
+}
+
+type headerCarrier struct{ c *fiber.Ctx }
+
+func (h headerCarrier) Get(key string) string { return h.c.Get(key) }
+func (h headerCarrier) Set(key, value string) { h.c.Request().Header.Set(key, value) }
+func (h headerCarrier) Keys() []string        { return []string{"traceparent", "tracestate"} }
+
+var uuidSegment = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// routeName returns the matched route pattern when Fiber exposes it, and a
+// normalised path with identifiers replaced otherwise, so span names stay
+// low-cardinality (ADR-0009).
+func routeName(c *fiber.Ctx) string {
+	if r := c.Route(); r != nil && r.Path != "" && r.Path != "/" {
+		return r.Path
+	}
+	segments := strings.Split(c.Path(), "/")
+	for i, s := range segments {
+		if uuidSegment.MatchString(s) {
+			segments[i] = ":id"
+			continue
+		}
+		if i > 0 && (segments[i-1] == "events" || segments[i-1] == "holds") {
+			segments[i] = ":id"
+		}
+	}
+	return strings.Join(segments, "/")
 }
 
 func writeSnapshot(c *websocket.Conn, snapshot []byte) error {

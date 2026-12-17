@@ -1,17 +1,46 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Npgsql;
+using OpenTelemetry.Exporter;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 
 var builder = WebApplication.CreateBuilder(args);
-var app = builder.Build();
 
 var connString = Environment.GetEnvironmentVariable("ConnectionStrings__Default")
     ?? "Host=localhost;Database=payments;Username=payments_app;Password=payments_app";
 // Cap the pool below Postgres max_connections (100) so a retry storm waits in
 // the app pool instead of failing with "too many clients already".
 connString = new NpgsqlConnectionStringBuilder(connString) { MaxPoolSize = 40, Timeout = 15 }.ConnectionString;
-var holdUrl = Environment.GetEnvironmentVariable("INVENTORY_URL") ?? "http://localhost:8002";
+var inventoryUrl = Environment.GetEnvironmentVariable("INVENTORY_URL") ?? "http://localhost:8002";
+
+// Tracing (ADR-0009): inbound HTTP server spans, outbound HttpClient spans for
+// the inventory saga calls, exported over OTLP/HTTP when an endpoint is set.
+var otelEndpoint = Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT");
+builder.Services.AddOpenTelemetry()
+    .ConfigureResource(r => r.AddService("payments"))
+    .WithTracing(tracing =>
+    {
+        tracing.AddAspNetCoreInstrumentation();
+        tracing.AddHttpClientInstrumentation();
+        if (!string.IsNullOrWhiteSpace(otelEndpoint))
+        {
+            tracing.AddOtlpExporter(o =>
+            {
+                o.Endpoint = new Uri(otelEndpoint.TrimEnd('/') + "/v1/traces");
+                o.Protocol = OtlpExportProtocol.HttpProtobuf;
+            });
+        }
+    });
+builder.Services.AddHttpClient("inventory", c =>
+{
+    c.BaseAddress = new Uri(inventoryUrl);
+    c.Timeout = TimeSpan.FromSeconds(3);
+});
+
+var app = builder.Build();
 
 async Task<NpgsqlConnection> Open()
 {
@@ -157,6 +186,7 @@ app.MapPost("/charges", async (HttpContext ctx) =>
     var currency = root.TryGetProperty("currency", out var c) ? c.GetString() ?? "" : "";
     if (holdId == "" || accountId == "" || amount <= 0 || currency is not ("IDR" or "USD" or "EUR"))
         return Results.Json(new { code = "bad_request", message = "holdId, accountId, amountMinor, currency required", traceId }, statusCode: 400);
+    Activity.Current?.SetTag("hold_id", holdId).SetTag("account_id", accountId);
 
     await using var conn = await Open();
     await using var tx = await conn.BeginTransactionAsync();
@@ -235,8 +265,46 @@ app.MapPost("/charges", async (HttpContext ctx) =>
         await outbox.ExecuteNonQueryAsync();
     }
     await tx.CommitAsync();
+
+    // The charge is committed; now drive the hold saga in inventory (ADR-0004).
+    // Success confirms the hold to SOLD so a buyer who never calls confirm is
+    // not charged for a seat that later expires. A decline releases the hold
+    // immediately instead of waiting for the TTL sweeper. Both calls run in
+    // this request's trace; transient failures are retried and, if inventory
+    // stays unreachable, the hold TTL is still the safety net.
+    var inventoryFactory = ctx.RequestServices.GetRequiredService<IHttpClientFactory>();
+    var sagaLogger = ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("payments.saga");
+    if (statusCode == 201)
+        await SyncInventory(inventoryFactory, "POST", $"/holds/{holdId}/confirm", $"charge-confirm-{chargeId}", sagaLogger);
+    else
+        await SyncInventory(inventoryFactory, "POST", $"/holds/{holdId}/release", $"charge-release-{chargeId}", sagaLogger);
     return Results.Content(responseJson, "application/json", Encoding.UTF8, statusCode);
 });
+
+// Calls inventory's confirm/release endpoint with a deterministic
+// idempotency key. Any non-5xx answer (200/204/404/409) is final; 5xx and
+// transport errors are retried with a short backoff.
+async Task SyncInventory(IHttpClientFactory factory, string method, string path, string idemKey, ILogger logger)
+{
+    var client = factory.CreateClient("inventory");
+    for (var attempt = 1; attempt <= 3; attempt++)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(new HttpMethod(method), path);
+            req.Headers.TryAddWithoutValidation("Idempotency-Key", idemKey);
+            using var res = await client.SendAsync(req);
+            if ((int)res.StatusCode < 500) return;
+        }
+        catch (Exception ex)
+        {
+            if (attempt == 3)
+                logger.LogWarning(ex, "inventory saga call {Method} {Path} failed after {Attempts} attempts", method, path, attempt);
+            continue;
+        }
+        if (attempt < 3) await Task.Delay(150 * attempt);
+    }
+}
 
 app.MapPost("/refunds", async (HttpContext ctx) =>
 {
