@@ -14,6 +14,16 @@ Scenarios are specified in `docs/adr/0010-load-test-acceptance.md`.
 | `k6/redis-kill.js` | fail-closed on cache loss | PASS 2026-12-16 (380/380 HTTP 503, zero holds) |
 | `k6/fairness.js` | bot fleet vs honest client | PASS 2026-12-16 after edge Redis rate limit (bot 1.00× honest; shared instrument bucket) |
 
+## Functional smoke test
+
+`smoke-e2e.mjs` (Node 22+, no dependencies) walks the whole stack through the edge after `SEED_DEMO=1 docker compose --profile apps up -d --build`:
+
+```powershell
+node loadtest/smoke-e2e.mjs
+```
+
+It checks health, the catalog proxy, a hold → idempotent replay → conflict → charge → confirm → release-twice sequence against the Postgres/Redis ledger, the edge rate limit (429 + `Retry-After`), trace headers, `/ws/availability` fan-out to two clients, that `/inventory/admin/*` is blocked at the edge, and the web container's `/api` proxy. It exits non-zero on any failure.
+
 ## Running
 
 ```powershell

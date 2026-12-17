@@ -28,7 +28,7 @@ Sources: DOJ press release (Dec 2020) · NYT (Jan 2018) · Variety (Oct 2017).
 
 | Service | Stack | Port | Owns |
 |---|---|---|---|
-| `catalog` | Django 5 / DRF | 8001 | Events, artists, venues, seat maps, promoter back-office |
+| `catalog` | Django 6 / DRF | 8001 | Events, artists, venues, seat maps, promoter back-office |
 | `inventory` | Spring Boot 3 (Java 21) | 8002 | Seat holds, allocation ledger, pricing tiers, booking saga |
 | `payments` | ASP.NET Core 8 | 8003 | Charges, refunds, promoter settlement, idempotency |
 | `edge` | Go 1.23 + Fiber | 8000 | Admission control, rate limiting, WebSocket availability, JWT |
@@ -51,8 +51,10 @@ The promoter back-office is Django Admin, not a second React app. See `docs/adr/
 # infra only — postgres, redis, nats, jaeger
 docker compose up -d
 
-# infra + the four services (only works once each service is implemented)
-docker compose --profile apps up -d
+# infra + the four services + web client (http://localhost:5173)
+# first run seeds demo catalog data; catalog applies Django migrations in its
+# entrypoint before gunicorn starts
+SEED_DEMO=1 docker compose --profile apps up -d --build
 
 # frontend dev server (proxies /api to the edge on :8000)
 cd apps/web
@@ -124,13 +126,14 @@ These are non-negotiable. A change that weakens one of these needs a new ADR tha
 |---|---|
 | ADR-0001 … 0011 | written |
 | API contracts (3 OpenAPI + event catalog) | written |
-| Infrastructure (compose, per-service databases) | validated with `docker compose config`, not yet started |
-| `catalog` (Django) | **implemented, 38 tests passing, smoke-tested over HTTP** |
+| Infrastructure (compose, per-service databases) | validated with `docker compose config`; full stack (infra + four services + web) starts and passes the smoke test |
+| `catalog` (Django) | **implemented, 38 tests passing, smoke-tested over HTTP** in its container (migrations run in `entrypoint.sh`; image on Python 3.14 for stdlib `uuid.uuid7()`) |
 | `apps/web` (React) | implemented, typechecks and builds; admission call wired to `POST /admission` |
 | `inventory` (Spring) | **implemented minimal** (holds/confirm/release/expiry, Redis Lua + Postgres ledger, outbox, admission verify); Docker image built, smoke-tested, load-tested |
 | `payments` (ASP.NET Core) | **implemented minimal** (charges/refunds/settlements, idempotency store, audit, outbox); Docker image built, smoke-tested, retry-storm tested |
-| `edge` (Go) | **implemented minimal** (health, admission, proxies to catalog/inventory/payments, trace); `go test ./...` passes, smoke-tested |
+| `edge` (Go) | **implemented minimal** (health, admission, proxies to catalog/inventory/payments, trace, `/ws/availability` fan-out with one poller per event); `go test ./...` passes |
 | Load test evidence | ADR-0001 evidence in `loadtest/reports/2026-12-16-summary.md`; ADR-0010 scenarios 2–5 in `loadtest/reports/2026-12-16-adr0010-scenarios.md` (2 PASS, 3 partial/TTL only, 4 PASS, 5 PASS after edge Redis rate limiting) |
+| End-to-end smoke test | `loadtest/smoke-e2e.mjs` against the composed stack: 29/29 checks passing (2026-12-17), including WS fan-out |
 
 ## Definition of done
 

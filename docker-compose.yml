@@ -60,6 +60,7 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-sro}:${POSTGRES_PASSWORD:-sro}@postgres:5432/catalog
       NATS_URL: nats://nats:4222
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+      SEED_DEMO: ${SEED_DEMO:-0}
     ports:
       - "8001:8001"
     depends_on:

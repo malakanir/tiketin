@@ -2,7 +2,7 @@
 
 Build them in this order. Each one is useful on its own, and each one teaches a different thing.
 
-## 1. `catalog` — Django 5 + DRF
+## 1. `catalog` — Django 6 + DRF
 
 **Teaches:** contract-first API design, admin as product surface, cacheable reads.
 

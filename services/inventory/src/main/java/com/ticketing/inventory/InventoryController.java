@@ -290,17 +290,19 @@ public class InventoryController {
             Map<String, Object> hold = rows.get(0);
             String state = (String) hold.get("state");
             if (state.equals("SOLD")) return "sold";
-            if (state.equals("RELEASED") || state.equals("EXPIRED")) return "ok";
+            // Already terminal: return without crediting Redis again below.
+            if (state.equals("RELEASED") || state.equals("EXPIRED")) return "noop";
             int quantity = (int) hold.get("quantity");
             jdbc.update("UPDATE holds SET state = 'RELEASED' WHERE hold_id = ?", holdId);
             jdbc.update("UPDATE seat_allocation SET state = 'RELEASED' WHERE hold_id = ?", holdId);
             jdbc.update("UPDATE section_capacity SET held = held - ? WHERE event_id = ? AND section_id = ?",
                     quantity, hold.get("eventId"), hold.get("sectionId"));
             outbox("inventory.hold.released", traceId, Map.of("hold_id", holdId.toString(), "reason", "buyer_request"));
-            return "ok";
+            return "released";
         });
         if ("missing".equals(outcome)) return error(404, "not_found", "unknown hold", traceId);
         if ("sold".equals(outcome)) return error(409, "already_sold", "hold is already sold", traceId);
+        if ("noop".equals(outcome)) return ResponseEntity.noContent().build();
         Map<String, Object> hold = jdbc.query("SELECT event_id, section_id, quantity FROM holds WHERE hold_id = ?",
                 rs -> rs.next() ? Map.of("eventId", rs.getString(1), "sectionId", rs.getString(2), "quantity", rs.getInt(3)) : Map.of(), holdId);
         if (!hold.isEmpty()) {

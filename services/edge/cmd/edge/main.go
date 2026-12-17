@@ -8,11 +8,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gofiber/contrib/websocket"
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/logger"
 	"github.com/gofiber/fiber/v2/middleware/recover"
 
 	"github.com/ticketing-engine/edge/internal/admission"
+	"github.com/ticketing-engine/edge/internal/availability"
 	"github.com/ticketing-engine/edge/internal/proxy"
 	"github.com/ticketing-engine/edge/internal/ratelimit"
 	"github.com/ticketing-engine/edge/internal/trace"
@@ -35,6 +37,12 @@ func main() {
 		log.Fatalf("rate limiter: %v", err)
 	}
 	defer limiter.Close()
+
+	pollMs, err := strconv.ParseInt(env("AVAILABILITY_POLL_MS", "2000"), 10, 64)
+	if err != nil || pollMs < 10 {
+		log.Fatalf("invalid AVAILABILITY_POLL_MS: %q", os.Getenv("AVAILABILITY_POLL_MS"))
+	}
+	hub := availability.NewHub(inventoryURL, time.Duration(pollMs)*time.Millisecond)
 
 	app := fiber.New(fiber.Config{
 		AppName:               "edge",
@@ -103,6 +111,55 @@ func main() {
 	app.Get("/admission", admissionHandler)
 	app.Post("/admission", admissionHandler)
 
+	// WebSocket availability: the edge polls inventory once per event and
+	// broadcasts each snapshot to every subscriber of that event (ADR-0001).
+	app.Use("/ws/availability", func(c *fiber.Ctx) error {
+		if websocket.IsWebSocketUpgrade(c) {
+			return c.Next()
+		}
+		return fiber.ErrUpgradeRequired
+	})
+	app.Get("/ws/availability", websocket.New(func(c *websocket.Conn) {
+		eventID := c.Query("eventId")
+		if eventID == "" {
+			eventID = c.Query("event_id")
+		}
+		if eventID == "" {
+			writeWSClose(c, websocket.ClosePolicyViolation, "eventId query parameter is required")
+			return
+		}
+		last, updates, cancel := hub.Subscribe(eventID)
+		defer cancel()
+
+		// A reader goroutine is the only way to notice a client disconnect
+		// while we are blocked waiting for the next snapshot to broadcast.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				if _, _, err := c.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}()
+
+		if len(last) > 0 {
+			if err := writeSnapshot(c, last); err != nil {
+				return
+			}
+		}
+		for {
+			select {
+			case <-done:
+				return
+			case snapshot := <-updates:
+				if err := writeSnapshot(c, snapshot); err != nil {
+					return
+				}
+			}
+		}
+	}))
+
 	catalogProxy := proxy.New(func(path, query string) string {
 		url := catalogURL + path
 		if query != "" {
@@ -117,6 +174,12 @@ func main() {
 	app.All("/catalog/*", func(c *fiber.Ctx) error {
 		upstream := "/" + strings.TrimPrefix(c.Params("*"), "/")
 		return catalogProxy.Forward(c, upstream)
+	})
+
+	// Admin endpoints are dev-only and not part of the public surface: never
+	// proxy them through the edge (load tests seed inventory on :8002 directly).
+	app.All("/inventory/admin/*", func(c *fiber.Ctx) error {
+		return writeError(c, fiber.StatusNotFound, "not_found", "unknown route")
 	})
 
 	inventoryProxy := proxy.New(func(path, query string) string {
@@ -177,6 +240,16 @@ func main() {
 	if err := app.Listen(listen); err != nil {
 		log.Fatalf("edge listen %s: %v", listen, err)
 	}
+}
+
+func writeSnapshot(c *websocket.Conn, snapshot []byte) error {
+	_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	return c.WriteMessage(websocket.TextMessage, snapshot)
+}
+
+func writeWSClose(c *websocket.Conn, code int, reason string) {
+	_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(time.Second))
+	_ = c.Close()
 }
 
 func writeError(c *fiber.Ctx, status int, code, message string) error {
