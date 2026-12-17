@@ -50,6 +50,17 @@ Two framing rules for the README:
 - The enumeration test reports a measured timing difference between "not found" and "forbidden" of under 5 ms.
 - One deliberately vulnerable build is kept in a branch to prove the tests actually catch the failure (a test that never fails has not been shown to work).
 
+### Recorded run — 2026-12-17
+
+Command: `node security/run-security-tests.mjs` → **36/36 checks passed** (stack: Compose `--profile apps`; harness and control-to-check map in `security/README.md`).
+
+- **Control 1 (short-lived, revocable tokens)**: payments issues HS256 access tokens (`iss=ticketing-payments`, `aud=payments`, `svc=payments`, `exp-iat=900`, per-account `ver`) and opaque rotating refresh tokens stored hashed in `refresh_tokens`. Tampered signatures and `alg:none` are `401`; refresh reuse returns `401` and revokes the account's token family; disabling an account bumps `token_version` and revokes refresh tokens, so the very next request with the old access token is `401`, `/auth/token` is `403 account_disabled`, and refresh is `401`.
+- **Control 2 (no cross-service token reuse)**: payments JWT as `X-Admission-Token` → `429 admission_required` (edge now verifies admission tokens, ADR-0006); admission token as payments bearer → `401`; admission token for another event/account → `429`.
+- **Control 3 (non-enumerable ids, drafts 404)**: draft ids are UUIDv7; drafts return `404` to anonymous and authenticated callers; 80 alternating draft/unknown lookups all `404` with median timing difference `0.28 ms` (< 5 ms); 50 guessed ids all `404`.
+- **Control 4 (per-resource authorisation + read auditing)**: valid-but-unauthorised `GET /payments/audit/{chargeId}` → `403`, owner read returns `200` with the `forbidden` row plus its own `allowed` read row; unauthorised refund → `403` + audit row; promoter reading another promoter's settlement → `403` + audit row; unknown audit resource → `404`. `settlements`, `audit`, `refunds` require a bearer token; `/auth/token`, `/accounts`, `/auth/refresh` are documented in `contracts/openapi/payments.yaml`.
+- **Control 6 (log scrubbing)**: 848 sampled lines from the four service containers contained none of the run's access/refresh tokens, no JWT-shaped strings and no refresh-token dumps.
+- **Gaps, stated plainly**: control 5 (anomaly alerts) is not built; `/auth/token` is a development credential exchange with no password/OIDC/MFA, and `POST /payments/charges` still trusts the caller-supplied `accountId`; the deliberately vulnerable branch and CI workflow for this suite are not created yet (the suite is a local script on the same stack as `smoke-e2e.mjs`).
+
 ## References
 
 - DOJ, US Attorney's Office EDNY — "Ticketmaster Pays $10 Million Criminal Fine For Intrusions Into Competitor's Computer Systems" (Dec 30, 2020)

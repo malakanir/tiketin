@@ -33,9 +33,97 @@ paths:
         '402': { description: Declined }
         '409': { description: Duplicate idempotency key with different payload }
 
+  /auth/token:
+    post:
+      summary: Exchange a known account id for short-lived tokens (local development exchange, no password)
+      description: >
+        Bootstrapped accounts only. Returns a 15-minute HS256 access token scoped
+        to `payments` (iss `ticketing-payments`, aud `payments`, svc `payments`)
+        and an opaque rotating refresh token stored hashed. Disabled accounts
+        get 403 account_disabled.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accountId]
+              properties:
+                accountId: { type: string }
+      responses:
+        '200':
+          description: Token pair
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accessToken: { type: string }
+                  tokenType: { type: string, example: Bearer }
+                  expiresIn: { type: integer, example: 900 }
+                  refreshToken: { type: string }
+                  refreshExpiresAt: { type: string, format: date-time }
+        '401': { description: Unknown account }
+        '403': { description: Account disabled }
+
+  /auth/refresh:
+    post:
+      summary: Rotate a refresh token
+      description: >
+        Marks the presented refresh token revoked and issues a new pair. Reusing
+        an already-rotated token returns 401 and revokes the account's token family.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken: { type: string }
+      responses:
+        '200': { description: New token pair }
+        '401': { description: Unknown, revoked, reused or expired refresh token }
+
+  /accounts:
+    post:
+      summary: Bootstrap an account (admin only)
+      description: Requires `X-Admin-Key` (env `PAYMENTS_ADMIN_KEY`) or an admin bearer token.
+      security: [{ adminKey: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                accountId: { type: string, description: Omit to generate a UUIDv7 }
+                role: { type: string, enum: [buyer, promoter, admin], default: buyer }
+                promoterId: { type: string, description: Required when role is promoter }
+      responses:
+        '201': { description: Created }
+        '401': { description: Missing or invalid admin credentials }
+        '409': { description: Account already exists }
+
+  /accounts/{accountId}/disable:
+    post:
+      summary: Disable an account and revoke all its tokens (admin only)
+      description: Sets disabled=true, bumps token_version, revokes refresh tokens and writes an audit row.
+      security: [{ adminKey: [] }, { bearerAuth: [] }]
+      parameters:
+        - name: accountId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Disabled }
+        '404': { description: Unknown account }
+
   /refunds:
     post:
       summary: Refund a charge
+      description: Requires a promoter token for the charge's promoter, or an admin token. Unauthorised callers get 403 and an audit row.
+      security: [{ bearerAuth: [] }]
       parameters:
         - name: Idempotency-Key
           in: header
@@ -52,12 +140,17 @@ paths:
                 chargeId: { type: string }
                 reason: { type: string }
       responses:
-        '201': { description: Refunded }
-        '409': { description: Already refunded }
+        '201': { description: Refunded; writes an audit row and a payments.charge.refunded outbox event }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Not the charge's promoter or an admin; audit row written }
+        '404': { description: Unknown charge }
+        '409': { description: Already refunded or idempotency conflict }
 
   /promoters/{promoterId}/settlements:
     get:
       summary: Settlement report for a promoter
+      description: Requires a promoter token for this promoterId, or an admin token. Reads write an audit row (allowed or forbidden).
+      security: [{ bearerAuth: [] }]
       parameters:
         - name: promoterId
           in: path
@@ -79,11 +172,17 @@ paths:
                   feesMinor: { type: integer }
                   netMinor: { type: integer }
                   currency: { type: string }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Another promoter's report; audit row written }
 
   /audit/{resourceId}:
     get:
       summary: Audit trail for a resource
-      description: Every read of a private object writes here (ADR-0008, control 4).
+      description: >
+        Every read of a private object writes here (ADR-0008, control 4):
+        allowed callers (admin, owning account, owning promoter) see the trail
+        including forbidden attempts. Requires a bearer token; unknown resources
+        are 404, resources owned by someone else are 403 plus an audit row.
       security: [{ bearerAuth: [] }]
       parameters:
         - name: resourceId
@@ -104,6 +203,9 @@ paths:
                     actorId: { type: string }
                     action: { type: string }
                     outcome: { type: string }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Not allowed to read this trail; audit row written }
+        '404': { description: Unknown resource }
 
 components:
   securitySchemes:
@@ -111,3 +213,7 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
+    adminKey:
+      type: apiKey
+      in: header
+      name: X-Admin-Key

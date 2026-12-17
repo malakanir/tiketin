@@ -6,6 +6,7 @@ using Npgsql;
 using OpenTelemetry.Exporter;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
+using Payments;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -15,6 +16,12 @@ var connString = Environment.GetEnvironmentVariable("ConnectionStrings__Default"
 // the app pool instead of failing with "too many clients already".
 connString = new NpgsqlConnectionStringBuilder(connString) { MaxPoolSize = 40, Timeout = 15 }.ConnectionString;
 var inventoryUrl = Environment.GetEnvironmentVariable("INVENTORY_URL") ?? "http://localhost:8002";
+// Identity (ADR-0008 control 1): short-lived HS256 access tokens scoped to
+// this service, opaque refresh tokens stored hashed, and an admin key for
+// bootstrapping accounts and disabling them on offboarding.
+var jwtSecret = Environment.GetEnvironmentVariable("PAYMENTS_JWT_SECRET") ?? "dev-jwt-secret-change-me";
+var adminKey = Environment.GetEnvironmentVariable("PAYMENTS_ADMIN_KEY") ?? "dev-admin-key";
+var refreshTtlSeconds = int.TryParse(Environment.GetEnvironmentVariable("PAYMENTS_REFRESH_TOKEN_TTL_SECONDS"), out var rt) && rt > 0 ? rt : 43200;
 
 // Tracing (ADR-0009): inbound HTTP server spans, outbound HttpClient spans for
 // the inventory saga calls, exported over OTLP/HTTP when an endpoint is set.
@@ -47,6 +54,86 @@ async Task<NpgsqlConnection> Open()
     var conn = new NpgsqlConnection(connString);
     await conn.OpenAsync();
     return conn;
+}
+
+static string TraceId(HttpContext ctx) => (string)ctx.Items["traceId"]!;
+
+static bool FixedTimeEquals(string a, string b)
+{
+    var x = Encoding.UTF8.GetBytes(a);
+    var y = Encoding.UTF8.GetBytes(b);
+    return x.Length == y.Length && CryptographicOperations.FixedTimeEquals(x, y);
+}
+
+// Every read of a private object writes an audit row (ADR-0008 control 4).
+async Task WriteAudit(NpgsqlConnection conn, string resourceId, string actorId, string action, string outcome, string traceId)
+{
+    await using var cmd = new NpgsqlCommand(
+        "INSERT INTO audit_log (resource_id, actor_id, action, outcome, trace_id) VALUES (@r, @a, @action, @o, @t)", conn);
+    cmd.Parameters.AddWithValue("r", resourceId);
+    cmd.Parameters.AddWithValue("a", actorId);
+    cmd.Parameters.AddWithValue("action", action);
+    cmd.Parameters.AddWithValue("o", outcome);
+    cmd.Parameters.AddWithValue("t", traceId);
+    await cmd.ExecuteNonQueryAsync();
+}
+
+async Task<AccountRow?> FindAccount(NpgsqlConnection conn, NpgsqlTransaction? tx, string accountId)
+{
+    await using var cmd = new NpgsqlCommand(
+        "SELECT account_id, role, promoter_id, disabled, token_version FROM accounts WHERE account_id = @a", conn, tx);
+    cmd.Parameters.AddWithValue("a", accountId);
+    await using var r = await cmd.ExecuteReaderAsync();
+    if (!await r.ReadAsync()) return null;
+    return new AccountRow(r.GetString(0), r.GetString(1), r.IsDBNull(2) ? null : r.GetString(2), r.GetBoolean(3), r.GetInt32(4));
+}
+
+async Task<TokenPair> IssueTokens(NpgsqlConnection conn, NpgsqlTransaction? tx, AccountRow account, DateTimeOffset now)
+{
+    var access = Jwt.IssueAccessToken(jwtSecret, account, now);
+    var refresh = Jwt.NewRefreshToken();
+    var refreshExpires = now.AddSeconds(refreshTtlSeconds);
+    await using var cmd = new NpgsqlCommand(
+        "INSERT INTO refresh_tokens (token_hash, account_id, expires_at) VALUES (@h, @a, @e)", conn, tx);
+    cmd.Parameters.AddWithValue("h", Jwt.Sha256Hex(refresh));
+    cmd.Parameters.AddWithValue("a", account.AccountId);
+    cmd.Parameters.AddWithValue("e", refreshExpires.UtcDateTime);
+    await cmd.ExecuteNonQueryAsync();
+    return new TokenPair(access, "Bearer", Jwt.AccessTtlSeconds, refresh, refreshExpires.ToString("o"));
+}
+
+// Verifies the bearer token's signature/claims and then the account state in
+// Postgres, so disabling an account or bumping token_version revokes access
+// tokens immediately instead of waiting for the 15-minute expiry.
+async Task<(AccountRow? Account, IResult? Failure)> Authenticate(HttpContext ctx, NpgsqlConnection conn, NpgsqlTransaction? tx = null)
+{
+    var traceId = TraceId(ctx);
+    var header = ctx.Request.Headers.Authorization.ToString();
+    var token = header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? header[7..].Trim() : "";
+    if (token.Length == 0 || !Jwt.TryVerifyAccessToken(jwtSecret, token, DateTimeOffset.UtcNow, out var claims))
+        return (null, Results.Json(new { code = "unauthorized", message = "valid bearer token required", traceId }, statusCode: 401));
+    var account = await FindAccount(conn, tx, claims.Subject);
+    if (account is null || account.Disabled || account.TokenVersion != claims.TokenVersion)
+        return (null, Results.Json(new { code = "unauthorized", message = "token revoked or account disabled", traceId }, statusCode: 401));
+    return (account, null);
+}
+
+// Admin surface: either the bootstrap X-Admin-Key or an admin bearer token.
+async Task<IResult?> RequireAdmin(HttpContext ctx, NpgsqlConnection conn)
+{
+    var key = ctx.Request.Headers["X-Admin-Key"].ToString();
+    if (key.Length > 0 && FixedTimeEquals(key, adminKey)) return null;
+    var (account, failure) = await Authenticate(ctx, conn);
+    if (failure is not null) return failure;
+    if (account!.Role != "admin")
+        return Results.Json(new { code = "forbidden", message = "admin role required", traceId = TraceId(ctx) }, statusCode: 403);
+    return null;
+}
+
+static async Task<string> ReadBody(HttpContext ctx)
+{
+    using var reader = new StreamReader(ctx.Request.Body);
+    return await reader.ReadToEndAsync() ?? "";
 }
 
 async Task EnsureSchema()
@@ -102,7 +189,23 @@ CREATE TABLE IF NOT EXISTS outbox_event (
     producer text NOT NULL DEFAULT 'payments',
     data jsonb NOT NULL,
     published boolean NOT NULL DEFAULT false
-);", conn);
+);
+CREATE TABLE IF NOT EXISTS accounts (
+    account_id text PRIMARY KEY,
+    role text NOT NULL CHECK (role IN ('buyer','promoter','admin')),
+    promoter_id text,
+    disabled boolean NOT NULL DEFAULT false,
+    token_version integer NOT NULL DEFAULT 0,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+    token_hash text PRIMARY KEY,
+    account_id text NOT NULL REFERENCES accounts(account_id),
+    expires_at timestamptz NOT NULL,
+    revoked_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS refresh_tokens_account_idx ON refresh_tokens (account_id);", conn);
             await cmd.ExecuteNonQueryAsync();
             return;
         }
@@ -164,6 +267,179 @@ app.MapGet("/health/ready", async () =>
     {
         return Results.Json(new { status = "unavailable" }, statusCode: 503);
     }
+});
+
+// ------------------------------------------------------------------ identity
+// ADR-0008 controls 1 and 2. Bootstrap a synthetic account (buyer, promoter or
+// admin); local development has no password/OIDC yet, so /auth/token exchanges
+// a known account id for short-lived tokens. Disabling an account bumps
+// token_version and revokes every refresh token, so both token kinds die at once.
+
+app.MapPost("/accounts", async (HttpContext ctx) =>
+{
+    var traceId = TraceId(ctx);
+    await using var conn = await Open();
+    var denied = await RequireAdmin(ctx, conn);
+    if (denied is not null) return denied;
+
+    JsonDocument doc;
+    try { doc = JsonDocument.Parse(await ReadBody(ctx)); }
+    catch { return Results.Json(new { code = "bad_request", message = "invalid JSON", traceId }, statusCode: 400); }
+    var root = doc.RootElement;
+    var role = root.TryGetProperty("role", out var rl) && rl.ValueKind == JsonValueKind.String ? rl.GetString() ?? "" : "buyer";
+    if (role is not ("buyer" or "promoter" or "admin"))
+        return Results.Json(new { code = "bad_request", message = "role must be buyer, promoter or admin", traceId }, statusCode: 400);
+    var promoterId = root.TryGetProperty("promoterId", out var pi) && pi.ValueKind == JsonValueKind.String ? pi.GetString() : null;
+    if (role == "promoter" && string.IsNullOrWhiteSpace(promoterId))
+        return Results.Json(new { code = "bad_request", message = "promoterId is required for promoter accounts", traceId }, statusCode: 400);
+    var accountId = root.TryGetProperty("accountId", out var ai) && ai.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(ai.GetString())
+        ? ai.GetString()! : Uuid7().ToString();
+    try
+    {
+        await using var insert = new NpgsqlCommand(
+            "INSERT INTO accounts (account_id, role, promoter_id) VALUES (@a, @r, @p)", conn);
+        insert.Parameters.AddWithValue("a", accountId);
+        insert.Parameters.AddWithValue("r", role);
+        insert.Parameters.AddWithValue("p", (object?)promoterId ?? DBNull.Value);
+        await insert.ExecuteNonQueryAsync();
+    }
+    catch (PostgresException ex) when (ex.SqlState == "23505")
+    {
+        return Results.Json(new { code = "conflict", message = "account already exists", traceId }, statusCode: 409);
+    }
+    await WriteAudit(conn, accountId, "admin", "account.create", "allowed", traceId);
+    return Results.Json(new { accountId, role, promoterId, traceId }, statusCode: 201);
+});
+
+app.MapPost("/auth/token", async (HttpContext ctx) =>
+{
+    var traceId = TraceId(ctx);
+    string accountId;
+    try
+    {
+        using var doc = JsonDocument.Parse(await ReadBody(ctx));
+        accountId = doc.RootElement.TryGetProperty("accountId", out var a) ? a.GetString() ?? "" : "";
+    }
+    catch { return Results.Json(new { code = "bad_request", message = "invalid JSON", traceId }, statusCode: 400); }
+    if (accountId == "") return Results.Json(new { code = "bad_request", message = "accountId is required", traceId }, statusCode: 400);
+
+    await using var conn = await Open();
+    var account = await FindAccount(conn, null, accountId);
+    if (account is null || account.Disabled)
+    {
+        await WriteAudit(conn, accountId, accountId, "token.issue", "denied", traceId);
+        return account is { Disabled: true }
+            ? Results.Json(new { code = "account_disabled", message = "account is disabled", traceId }, statusCode: 403)
+            : Results.Json(new { code = "invalid_credentials", message = "unknown account", traceId }, statusCode: 401);
+    }
+    var pair = await IssueTokens(conn, null, account, DateTimeOffset.UtcNow);
+    await WriteAudit(conn, accountId, accountId, "token.issue", "issued", traceId);
+    return Results.Json(pair);
+});
+
+app.MapPost("/auth/refresh", async (HttpContext ctx) =>
+{
+    var traceId = TraceId(ctx);
+    string refreshToken;
+    try
+    {
+        using var doc = JsonDocument.Parse(await ReadBody(ctx));
+        refreshToken = doc.RootElement.TryGetProperty("refreshToken", out var r) ? r.GetString() ?? "" : "";
+    }
+    catch { return Results.Json(new { code = "bad_request", message = "invalid JSON", traceId }, statusCode: 400); }
+    if (refreshToken == "") return Results.Json(new { code = "bad_request", message = "refreshToken is required", traceId }, statusCode: 400);
+
+    var hash = Jwt.Sha256Hex(refreshToken);
+    await using var conn = await Open();
+    await using var tx = await conn.BeginTransactionAsync();
+    string? accountId = null;
+    string? role = null;
+    string? promoterId = null;
+    bool disabled = false;
+    int tokenVersion = 0;
+    DateTime expiresAt = default;
+    bool revoked = false;
+    await using (var cmd = new NpgsqlCommand(@"
+SELECT rt.account_id, a.role, a.promoter_id, a.disabled, a.token_version, rt.expires_at, rt.revoked_at
+FROM refresh_tokens rt JOIN accounts a ON a.account_id = rt.account_id
+WHERE rt.token_hash = @h FOR UPDATE OF rt", conn, tx))
+    {
+        cmd.Parameters.AddWithValue("h", hash);
+        await using var r = await cmd.ExecuteReaderAsync();
+        if (await r.ReadAsync())
+        {
+            accountId = r.GetString(0);
+            role = r.GetString(1);
+            promoterId = r.IsDBNull(2) ? null : r.GetString(2);
+            disabled = r.GetBoolean(3);
+            tokenVersion = r.GetInt32(4);
+            expiresAt = r.GetDateTime(5);
+            revoked = !r.IsDBNull(6);
+        }
+    }
+    if (accountId is null)
+    {
+        await tx.RollbackAsync();
+        return Results.Json(new { code = "invalid_refresh", message = "unknown refresh token", traceId }, statusCode: 401);
+    }
+    if (revoked)
+    {
+        // Reuse of an already-rotated token: revoke the whole account family.
+        await using (var revokeAll = new NpgsqlCommand(
+            "UPDATE refresh_tokens SET revoked_at = now() WHERE account_id = @a AND revoked_at IS NULL", conn, tx))
+        {
+            revokeAll.Parameters.AddWithValue("a", accountId);
+            await revokeAll.ExecuteNonQueryAsync();
+        }
+        await tx.CommitAsync();
+        await WriteAudit(conn, accountId, accountId, "token.refresh", "reuse_detected", traceId);
+        return Results.Json(new { code = "invalid_refresh", message = "refresh token already used or revoked", traceId }, statusCode: 401);
+    }
+    if (disabled || expiresAt <= DateTime.UtcNow)
+    {
+        var outcome = disabled ? "account_disabled" : "expired";
+        await tx.RollbackAsync();
+        await WriteAudit(conn, accountId, accountId, "token.refresh", outcome, traceId);
+        return Results.Json(new { code = disabled ? "account_disabled" : "invalid_refresh", message = "refresh token not usable", traceId }, statusCode: 401);
+    }
+    await using (var rotate = new NpgsqlCommand(
+        "UPDATE refresh_tokens SET revoked_at = now() WHERE token_hash = @h", conn, tx))
+    {
+        rotate.Parameters.AddWithValue("h", hash);
+        await rotate.ExecuteNonQueryAsync();
+    }
+    var account = new AccountRow(accountId, role!, promoterId, disabled, tokenVersion);
+    var pair = await IssueTokens(conn, tx, account, DateTimeOffset.UtcNow);
+    await tx.CommitAsync();
+    await WriteAudit(conn, accountId, accountId, "token.refresh", "issued", traceId);
+    return Results.Json(pair);
+});
+
+app.MapPost("/accounts/{accountId}/disable", async (HttpContext ctx, string accountId) =>
+{
+    var traceId = TraceId(ctx);
+    await using var conn = await Open();
+    var denied = await RequireAdmin(ctx, conn);
+    if (denied is not null) return denied;
+    await using var tx = await conn.BeginTransactionAsync();
+    int tokenVersion;
+    await using (var disable = new NpgsqlCommand(
+        "UPDATE accounts SET disabled = true, token_version = token_version + 1 WHERE account_id = @a RETURNING token_version", conn, tx))
+    {
+        disable.Parameters.AddWithValue("a", accountId);
+        var result = await disable.ExecuteScalarAsync();
+        if (result is null) { await tx.RollbackAsync(); return Results.Json(new { code = "not_found", message = "unknown account", traceId }, statusCode: 404); }
+        tokenVersion = Convert.ToInt32(result);
+    }
+    await using (var revoke = new NpgsqlCommand(
+        "UPDATE refresh_tokens SET revoked_at = now() WHERE account_id = @a AND revoked_at IS NULL", conn, tx))
+    {
+        revoke.Parameters.AddWithValue("a", accountId);
+        await revoke.ExecuteNonQueryAsync();
+    }
+    await tx.CommitAsync();
+    await WriteAudit(conn, accountId, "admin", "account.disable", "revoked", traceId);
+    return Results.Json(new { accountId, disabled = true, tokenVersion, traceId });
 });
 
 app.MapPost("/charges", async (HttpContext ctx) =>
@@ -308,7 +584,7 @@ async Task SyncInventory(IHttpClientFactory factory, string method, string path,
 
 app.MapPost("/refunds", async (HttpContext ctx) =>
 {
-    var traceId = (string)ctx.Items["traceId"]!;
+    var traceId = TraceId(ctx);
     var key = ctx.Request.Headers["Idempotency-Key"].ToString();
     if (string.IsNullOrWhiteSpace(key))
         return Results.Json(new { code = "bad_request", message = "Idempotency-Key is required", traceId }, statusCode: 400);
@@ -324,6 +600,26 @@ app.MapPost("/refunds", async (HttpContext ctx) =>
         return Results.Json(new { code = "bad_request", message = "chargeId and reason required", traceId }, statusCode: 400);
 
     await using var conn = await Open();
+    var (account, authFailure) = await Authenticate(ctx, conn);
+    if (authFailure is not null) return authFailure;
+
+    // Per-resource authorization (ADR-0008 control 4): only the charge's
+    // promoter or an admin may refund it. A valid token for someone else gets
+    // 403 and leaves an audit row.
+    string? chargePromoter;
+    await using (var pre = new NpgsqlCommand("SELECT promoter_id FROM charges WHERE charge_id = @id", conn))
+    {
+        pre.Parameters.AddWithValue("id", chargeId);
+        var owner = await pre.ExecuteScalarAsync();
+        if (owner is null) return Results.Json(new { code = "not_found", message = "unknown charge", traceId }, statusCode: 404);
+        chargePromoter = (string)owner;
+    }
+    if (!(account!.Role == "admin" || (account.Role == "promoter" && account.PromoterId == chargePromoter)))
+    {
+        await WriteAudit(conn, chargeId.ToString(), account.AccountId, "refund", "forbidden", traceId);
+        return Results.Json(new { code = "forbidden", message = "not allowed to refund this charge", traceId }, statusCode: 403);
+    }
+
     await using var tx = await conn.BeginTransactionAsync();
     await using (var gate = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended(@k, 0))", conn, tx))
     {
@@ -394,38 +690,115 @@ app.MapPost("/refunds", async (HttpContext ctx) =>
         idem.Parameters.AddWithValue("b", response);
         await idem.ExecuteNonQueryAsync();
     }
+    await using (var audit = new NpgsqlCommand(
+        "INSERT INTO audit_log (resource_id, actor_id, action, outcome, trace_id) VALUES (@r, @a, 'refund', 'refunded', @t)", conn, tx))
+    {
+        audit.Parameters.AddWithValue("r", chargeId.ToString());
+        audit.Parameters.AddWithValue("a", account.AccountId);
+        audit.Parameters.AddWithValue("t", traceId);
+        await audit.ExecuteNonQueryAsync();
+    }
+    await using (var outbox = new NpgsqlCommand(
+        "INSERT INTO outbox_event (id, type, trace_id, data) VALUES (@id, 'payments.charge.refunded', @t, @d::jsonb)", conn, tx))
+    {
+        outbox.Parameters.AddWithValue("id", Uuid7());
+        outbox.Parameters.AddWithValue("t", traceId);
+        outbox.Parameters.AddWithValue("d", JsonSerializer.Serialize(new
+        {
+            charge_id = chargeId.ToString(), refund_id = refundId.ToString(), amount_minor = amount, currency, reason
+        }));
+        await outbox.ExecuteNonQueryAsync();
+    }
     await tx.CommitAsync();
     return Results.Content(response, "application/json", Encoding.UTF8, 201);
 });
 
-app.MapGet("/promoters/{promoterId}/settlements", async (string promoterId, string? period) =>
+app.MapGet("/promoters/{promoterId}/settlements", async (HttpContext ctx, string promoterId, string? period) =>
 {
+    var traceId = TraceId(ctx);
     await using var conn = await Open();
+    var (account, failure) = await Authenticate(ctx, conn);
+    if (failure is not null) return failure;
+
+    // Private promoter report: only that promoter or an admin may read it, and
+    // every allowed or forbidden read writes an audit row (ADR-0008 control 4).
+    var allowed = account!.Role == "admin" || (account.Role == "promoter" && account.PromoterId == promoterId);
+    if (!allowed)
+    {
+        await WriteAudit(conn, promoterId, account.AccountId, "settlement.read", "forbidden", traceId);
+        return Results.Json(new { code = "forbidden", message = "not allowed to read this promoter's settlement", traceId }, statusCode: 403);
+    }
+
     await using var cmd = new NpgsqlCommand(@"
 SELECT COALESCE(SUM(amount_minor), 0)::bigint, COALESCE(MAX(currency), 'IDR')
 FROM charges
 WHERE promoter_id = @p AND status = 'SUCCEEDED'
-  AND (@period IS NULL OR to_char(created_at, 'YYYY-MM') = @period)", conn);
+  AND (@period::text IS NULL OR to_char(created_at, 'YYYY-MM') = @period::text)", conn);
     cmd.Parameters.AddWithValue("p", promoterId);
     cmd.Parameters.AddWithValue("period", (object?)period ?? DBNull.Value);
     await using var r = await cmd.ExecuteReaderAsync();
     await r.ReadAsync();
     var gross = r.GetInt64(0);
     var currency = r.GetString(1);
+    await r.CloseAsync();
+    await WriteAudit(conn, promoterId, account.AccountId, "settlement.read", "allowed", traceId);
     var fees = gross * 5 / 100;
-    return Results.Json(new { promoterId, grossMinor = gross, feesMinor = fees, netMinor = gross - fees, currency });
+    return Results.Json(new { promoterId, grossMinor = gross, feesMinor = fees, netMinor = gross - fees, currency, traceId });
 });
 
-app.MapGet("/audit/{resourceId}", async (string resourceId) =>
+app.MapGet("/audit/{resourceId}", async (HttpContext ctx, string resourceId) =>
 {
+    var traceId = TraceId(ctx);
     await using var conn = await Open();
+    var (account, failure) = await Authenticate(ctx, conn);
+    if (failure is not null) return failure;
+
+    // Resolve the private object to decide ownership. Unknown ids are 404, not
+    // 403, so the endpoint cannot be used to enumerate resources (control 3).
+    string? owner = null;
+    string? promoter = null;
+    var isAccount = false;
+    var isPromoter = false;
+    if (Guid.TryParse(resourceId, out var gid))
+    {
+        await using var c = new NpgsqlCommand("SELECT account_id, promoter_id FROM charges WHERE charge_id = @id", conn);
+        c.Parameters.AddWithValue("id", gid);
+        await using var r = await c.ExecuteReaderAsync();
+        if (await r.ReadAsync()) { owner = r.GetString(0); promoter = r.GetString(1); }
+    }
+    if (owner is null)
+    {
+        var acct = await FindAccount(conn, null, resourceId);
+        if (acct is not null) { owner = acct.AccountId; isAccount = true; }
+    }
+    if (owner is null)
+    {
+        // Promoter ids are private objects too (settlement reports audit against them).
+        await using var c = new NpgsqlCommand("SELECT 1 FROM accounts WHERE promoter_id = @p LIMIT 1", conn);
+        c.Parameters.AddWithValue("p", resourceId);
+        if (await c.ExecuteScalarAsync() is not null) { promoter = resourceId; isPromoter = true; }
+    }
+    if (owner is null && !isPromoter)
+        return Results.Json(new { code = "not_found", message = "unknown resource", traceId }, statusCode: 404);
+
+    var allowed = account!.Role == "admin"
+        || (isAccount && owner == account.AccountId)
+        || (!isAccount && !isPromoter && (owner == account.AccountId || (account.Role == "promoter" && account.PromoterId == promoter)))
+        || (isPromoter && account.Role == "promoter" && account.PromoterId == promoter);
+    if (!allowed)
+    {
+        await WriteAudit(conn, resourceId, account.AccountId, "audit.read", "forbidden", traceId);
+        return Results.Json(new { code = "forbidden", message = "not allowed to read this audit trail", traceId }, statusCode: 403);
+    }
+    await WriteAudit(conn, resourceId, account.AccountId, "audit.read", "allowed", traceId);
+
     await using var cmd = new NpgsqlCommand(
-        "SELECT at, actor_id, action, outcome FROM audit_log WHERE resource_id = @r ORDER BY at", conn);
+        "SELECT at, actor_id, action, outcome FROM audit_log WHERE resource_id = @r ORDER BY at, id", conn);
     cmd.Parameters.AddWithValue("r", resourceId);
     var rows = new List<object>();
-    await using var r = await cmd.ExecuteReaderAsync();
-    while (await r.ReadAsync())
-        rows.Add(new { at = r.GetDateTime(0), actorId = r.GetString(1), action = r.GetString(2), outcome = r.GetString(3) });
+    await using var rowsReader = await cmd.ExecuteReaderAsync();
+    while (await rowsReader.ReadAsync())
+        rows.Add(new { at = rowsReader.GetDateTime(0), actorId = rowsReader.GetString(1), action = rowsReader.GetString(2), outcome = rowsReader.GetString(3) });
     return Results.Json(rows);
 });
 

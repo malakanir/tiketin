@@ -243,30 +243,39 @@ func main() {
 		}
 		return url
 	})
-	// Hold acquisition is rate-limited per account and, when the caller sends
-	// X-Payment-Instrument, per shared payment instrument (ADR-0006, ADR-0007).
+	// Hold acquisition requires a valid admission token (ADR-0006). Edge
+	// verifies it before rate limiting or proxying so unauthenticated traffic
+	// never reaches inventory; inventory verifies it again as defence in depth.
+	// Rate limiting is keyed by the account bound into the token (ADR-0007).
 	app.Post("/inventory/events/:eventId/holds", func(c *fiber.Ctx) error {
 		var body struct {
 			AccountID string `json:"accountId"`
 		}
 		_ = json.Unmarshal(c.Body(), &body)
-		accountID := c.Get("X-Account-Id")
-		if accountID == "" {
-			accountID = body.AccountID
+		statedAccount := c.Get("X-Account-Id")
+		if statedAccount == "" {
+			statedAccount = body.AccountID
 		}
-		if accountID != "" {
-			allowed, err := limiter.Allow(c.UserContext(), c.Params("eventId"), accountID, c.Get("X-Payment-Instrument"))
-			if err != nil {
-				return writeError(c, fiber.StatusServiceUnavailable, "rate_limiter_unavailable", "rate limiter unavailable")
-			}
-			if !allowed {
-				c.Set("Retry-After", "1")
-				return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{
-					"code":    "rate_limited",
-					"message": "too many hold requests for this account",
-					"traceId": c.Locals("traceId"),
-				})
-			}
+		claims, err := admission.Authorize(secret, c.Get("X-Admission-Token"), c.Params("eventId"), statedAccount, time.Now())
+		if err != nil {
+			c.Set("Retry-After", "1")
+			return writeError(c, fiber.StatusTooManyRequests, "admission_required", "valid admission token required")
+		}
+		oteltrace.SpanFromContext(c.UserContext()).SetAttributes(
+			attribute.String("event_id", c.Params("eventId")),
+			attribute.String("account_id", claims.AccountID),
+		)
+		allowed, err := limiter.Allow(c.UserContext(), c.Params("eventId"), claims.AccountID, c.Get("X-Payment-Instrument"))
+		if err != nil {
+			return writeError(c, fiber.StatusServiceUnavailable, "rate_limiter_unavailable", "rate limiter unavailable")
+		}
+		if !allowed {
+			c.Set("Retry-After", "1")
+			return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{
+				"code":    "rate_limited",
+				"message": "too many hold requests for this account",
+				"traceId": c.Locals("traceId"),
+			})
 		}
 		return inventoryProxy.Forward(c, "/events/"+c.Params("eventId")+"/holds")
 	})

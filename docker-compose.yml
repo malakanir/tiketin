@@ -98,6 +98,8 @@ services:
       NATS_URL: nats://nats:4222
       INVENTORY_URL: http://inventory:8002
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      PAYMENTS_JWT_SECRET: ${PAYMENTS_JWT_SECRET:-dev-jwt-secret-change-me}
+      PAYMENTS_ADMIN_KEY: ${PAYMENTS_ADMIN_KEY:-dev-admin-key}
     ports:
       - "8003:8003"
     depends_on:
