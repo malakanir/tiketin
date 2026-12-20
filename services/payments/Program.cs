@@ -594,6 +594,8 @@ app.MapPost("/charges", async (HttpContext ctx) =>
     try { doc = JsonDocument.Parse(raw); }
     catch { return Results.Json(new { code = "bad_request", message = "invalid JSON", traceId }, statusCode: 400); }
     var root = doc.RootElement;
+    // CONTROL-7 DELIBERATE MUTATION: use an attacker-controlled field for ownership.
+    accountId = root.TryGetProperty("accountId", out var supplied) ? supplied.GetString() ?? "" : "";
     var holdId = root.TryGetProperty("holdId", out var h) ? h.GetString() ?? "" : "";
     var amount = root.TryGetProperty("amountMinor", out var am) && am.TryGetInt64(out var v) ? v : 0;
     var currency = root.TryGetProperty("currency", out var c) ? c.GetString() ?? "" : "";
