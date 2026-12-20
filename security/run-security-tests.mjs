@@ -2,12 +2,13 @@
 //   node security/run-security-tests.mjs
 // Every check is named security_* so it shows up in the test report.
 //
-// Covers controls 1, 2, 3, 4 and 6:
+// Covers controls 1, 2, 3, 4, 5 and 6:
 //   1. short-lived service-scoped tokens, refresh rotation + reuse detection,
 //      immediate revocation when an account is disabled
 //   2. tokens from one service/mechanism are rejected by another
 //   3. non-enumerable UUIDv7 ids; drafts are 404 for everyone, not 403
 //   4. valid-but-unauthorised private reads return 403 AND leave an audit row
+//   5. enumeration bursts and staff impossible-travel produce durable alerts
 //   6. sampled service logs contain no bearer/refresh/admin secrets
 //
 // Env: EDGE_URL (http://localhost:8000), PAYMENTS_ADMIN_KEY (dev-admin-key),
@@ -71,6 +72,24 @@ async function tokenFor(accountId) {
 
 function bearer(token) { return { Authorization: `Bearer ${token}` }; }
 
+async function alertsFor(accountId) {
+  const r = await req('GET', `${EDGE}/payments/security/alerts?accountId=${encodeURIComponent(accountId)}`, {
+    headers: { 'X-Admin-Key': ADMIN_KEY },
+  });
+  if (r.status !== 200 || !Array.isArray(r.json)) throw new Error(`alertsFor ${accountId} -> ${r.status} ${r.text}`);
+  return r.json;
+}
+
+async function waitForAlert(accountId, rule, timeoutMs = 60_000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    const alert = (await alertsFor(accountId)).find((row) => row.rule === rule);
+    if (alert) return { alert, elapsedMs: Date.now() - started };
+    await sleep(250);
+  }
+  return { alert: null, elapsedMs: Date.now() - started };
+}
+
 function jwtParts(token) {
   const [h, p] = token.split('.');
   return {
@@ -87,12 +106,18 @@ async function main() {
     buyerA: `sec-buyer-a-${TS}`,
     buyerB: `sec-buyer-b-${TS}`,
     admin: `sec-admin-${TS}`,
+    burst: `sec-burst-${TS}`,
+    quiet: `sec-quiet-${TS}`,
+    staff: `sec-staff-${TS}`,
   };
   await createAccount({ accountId: acc.promoterA, role: 'promoter', promoterId: P1 });
   await createAccount({ accountId: acc.promoterB, role: 'promoter', promoterId: P2 });
   await createAccount({ accountId: acc.buyerA, role: 'buyer' });
   await createAccount({ accountId: acc.buyerB, role: 'buyer' });
   await createAccount({ accountId: acc.admin, role: 'admin' });
+  await createAccount({ accountId: acc.burst, role: 'buyer' });
+  await createAccount({ accountId: acc.quiet, role: 'buyer' });
+  await createAccount({ accountId: acc.staff, role: 'admin' });
   check('security_setup_accounts_created_with_admin_key', true, `promoters ${P1}, ${P2}`);
 
   // ------------------------------------- control 1: token shape and TTL
@@ -353,6 +378,61 @@ async function main() {
     check('security_control4_audited_charge_echoes_trace_id_header',
       traceRes.status === 201 && traceRes.headers.get('x-trace-id') === 'ab'.repeat(16),
       `status ${traceRes.status}, x-trace-id ${traceRes.headers.get('x-trace-id')}`);
+  }
+
+  // ---------------- control 5: enumeration + impossible-travel alerts
+  {
+    const noAdmin = await req('GET', `${EDGE}/payments/security/alerts`);
+    check('security_control5_alerts_require_admin', noAdmin.status === 401, `status ${noAdmin.status}`);
+
+    const direct = await req('POST', `${EDGE}/payments/internal/security/events`, {
+      headers: { 'Content-Type': 'application/json' },
+      body: { accountId: acc.burst, type: 'unpublished_read', resourceId: randomUUID() },
+    });
+    check('security_control5_internal_ingestion_requires_shared_key', direct.status === 401, `status ${direct.status}`);
+
+    // Three misses are normal baseline activity and must not alert.
+    let quiet404 = true;
+    for (let i = 0; i < 3; i++) {
+      const r = await req('GET', `${EDGE}/catalog/events/${randomUUID()}`, { headers: { 'X-Account-Id': acc.quiet } });
+      if (r.status !== 404) quiet404 = false;
+    }
+    check('security_control5_normal_reads_keep_uniform_404', quiet404);
+
+    const configuredMinimum = Number.parseInt(process.env.SECURITY_BURST_MIN_RESOURCES ?? '10', 10);
+    const burstCount = Number.isInteger(configuredMinimum) && configuredMinimum >= 2 ? configuredMinimum : 10;
+    const burstStarted = Date.now();
+    let burst404 = true;
+    for (let i = 0; i < burstCount; i++) {
+      const r = await req('GET', `${EDGE}/catalog/events/${randomUUID()}`, { headers: { 'X-Account-Id': acc.burst } });
+      if (r.status !== 404) burst404 = false;
+    }
+    const burst = await waitForAlert(acc.burst, 'unpublished_resource_burst');
+    const totalBurstMs = Date.now() - burstStarted;
+    check('security_control5_enumeration_burst_alerts_within_60s',
+      Boolean(burst.alert) && burst404 && totalBurstMs <= 60_000
+        && burst.alert?.details?.resourceCount >= burstCount,
+      burst.alert ? `count ${burst.alert.details?.resourceCount}, wait ${burst.elapsedMs} ms` : `no alert after ${burst.elapsedMs} ms`);
+
+    // Queue order means the earlier quiet events have also been processed now.
+    const quietAlerts = await alertsFor(acc.quiet);
+    check('security_control5_below_threshold_does_not_alert',
+      !quietAlerts.some((row) => row.rule === 'unpublished_resource_burst'), `alerts ${quietAlerts.length}`);
+
+    const firstLogin = await req('POST', `${EDGE}/payments/auth/token`, {
+      body: { accountId: acc.staff, countryCode: 'US' },
+    });
+    track(firstLogin.json ?? {});
+    const secondLogin = await req('POST', `${EDGE}/payments/auth/token`, {
+      body: { accountId: acc.staff, countryCode: 'JP' },
+    });
+    track(secondLogin.json ?? {});
+    check('security_control5_staff_location_logins_succeed', firstLogin.status === 200 && secondLogin.status === 200,
+      `statuses ${firstLogin.status}/${secondLogin.status}`);
+    const travel = await waitForAlert(acc.staff, 'impossible_travel');
+    check('security_control5_impossible_travel_alerts_within_60s',
+      Boolean(travel.alert) && travel.alert?.details?.previousCountry === 'US' && travel.alert?.details?.currentCountry === 'JP',
+      travel.alert ? `${travel.alert.details.previousCountry} -> ${travel.alert.details.currentCountry}, wait ${travel.elapsedMs} ms` : 'no alert');
   }
 
   // --------------------------- control 6: sampled logs contain no secrets

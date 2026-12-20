@@ -35,7 +35,7 @@ paths:
 
   /auth/token:
     post:
-      summary: Exchange a known account id for short-lived tokens (local development exchange, no password)
+      summary: Exchange an account id for tokens; staff may supply an optional countryCode for impossible-travel detection
       description: >
         Bootstrapped accounts only. Returns a 15-minute HS256 access token scoped
         to `payments` (iss `ticketing-payments`, aud `payments`, svc `payments`)
@@ -175,6 +175,57 @@ paths:
         '401': { description: Missing or invalid bearer token }
         '403': { description: Another promoter's report; audit row written }
 
+  /security/alerts:
+    get:
+      summary: List anomaly alerts (admin only)
+      description: Returns persisted enumeration-burst and impossible-travel alerts (ADR-0008 control 5).
+      security: [{ adminKey: [] }, { bearerAuth: [] }]
+      parameters:
+        - name: accountId
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Up to 200 newest alerts
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    alertId: { type: string, format: uuid }
+                    accountId: { type: string }
+                    rule: { type: string, enum: [unpublished_resource_burst, impossible_travel] }
+                    details: { type: object }
+                    createdAt: { type: string, format: date-time }
+        '401': { description: Missing or invalid admin credentials }
+        '403': { description: Admin role required }
+
+  /internal/security/events:
+    post:
+      summary: Record an internal edge security observation
+      description: Internal service endpoint; requires the shared X-Security-Event-Key header.
+      security: [{ securityEventKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accountId, type, observedAt]
+              properties:
+                accountId: { type: string, maxLength: 200 }
+                type: { type: string, enum: [unpublished_read, staff_location] }
+                resourceId: { type: string, maxLength: 200 }
+                countryCode: { type: string, pattern: '^[A-Za-z]{2}$' }
+                observedAt: { type: string, format: date-time }
+      responses:
+        '202': { description: Observation persisted and evaluated }
+        '400': { description: Invalid observation }
+        '401': { description: Invalid internal key }
+
   /audit/{resourceId}:
     get:
       summary: Audit trail for a resource
@@ -213,6 +264,10 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
+    securityEventKey:
+      type: apiKey
+      in: header
+      name: X-Security-Event-Key
     adminKey:
       type: apiKey
       in: header

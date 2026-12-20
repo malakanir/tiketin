@@ -1,0 +1,2 @@
+# Linux container entrypoints must keep LF even with core.autocrlf=true on Windows.
+*.sh text eol=lf

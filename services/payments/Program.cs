@@ -22,6 +22,9 @@ var inventoryUrl = Environment.GetEnvironmentVariable("INVENTORY_URL") ?? "http:
 var jwtSecret = Environment.GetEnvironmentVariable("PAYMENTS_JWT_SECRET") ?? "dev-jwt-secret-change-me";
 var adminKey = Environment.GetEnvironmentVariable("PAYMENTS_ADMIN_KEY") ?? "dev-admin-key";
 var refreshTtlSeconds = int.TryParse(Environment.GetEnvironmentVariable("PAYMENTS_REFRESH_TOKEN_TTL_SECONDS"), out var rt) && rt > 0 ? rt : 43200;
+var securityEventKey = Environment.GetEnvironmentVariable("SECURITY_EVENT_KEY") ?? "dev-security-event-key";
+var burstMinimum = int.TryParse(Environment.GetEnvironmentVariable("SECURITY_BURST_MIN_RESOURCES"), out var bm) && bm >= 2 ? bm : 10;
+var impossibleTravelSeconds = int.TryParse(Environment.GetEnvironmentVariable("SECURITY_IMPOSSIBLE_TRAVEL_SECONDS"), out var it) && it > 0 ? it : 7200;
 
 // Tracing (ADR-0009): inbound HTTP server spans, outbound HttpClient spans for
 // the inventory saga calls, exported over OTLP/HTTP when an endpoint is set.
@@ -190,6 +193,31 @@ CREATE TABLE IF NOT EXISTS outbox_event (
     data jsonb NOT NULL,
     published boolean NOT NULL DEFAULT false
 );
+CREATE TABLE IF NOT EXISTS security_events (
+    id bigserial PRIMARY KEY,
+    account_id text NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('unpublished_read','staff_location')),
+    resource_id text,
+    country_code char(2),
+    occurred_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS security_events_account_time_idx ON security_events (account_id, kind, occurred_at);
+CREATE TABLE IF NOT EXISTS security_rule_baselines (
+    account_id text NOT NULL,
+    rule text NOT NULL,
+    maximum bigint NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (account_id, rule)
+);
+CREATE TABLE IF NOT EXISTS security_alerts (
+    alert_id uuid PRIMARY KEY,
+    account_id text NOT NULL,
+    rule text NOT NULL,
+    details jsonb NOT NULL,
+    window_start timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (account_id, rule, window_start)
+);
 CREATE TABLE IF NOT EXISTS accounts (
     account_id text PRIMARY KEY,
     role text NOT NULL CHECK (role IN ('buyer','promoter','admin')),
@@ -315,13 +343,19 @@ app.MapPost("/auth/token", async (HttpContext ctx) =>
 {
     var traceId = TraceId(ctx);
     string accountId;
+    string? countryCode = ctx.Request.Headers["X-Country-Code"].ToString();
     try
     {
         using var doc = JsonDocument.Parse(await ReadBody(ctx));
         accountId = doc.RootElement.TryGetProperty("accountId", out var a) ? a.GetString() ?? "" : "";
+        if (string.IsNullOrWhiteSpace(countryCode))
+            countryCode = doc.RootElement.TryGetProperty("countryCode", out var cc) ? cc.GetString() : null;
     }
     catch { return Results.Json(new { code = "bad_request", message = "invalid JSON", traceId }, statusCode: 400); }
     if (accountId == "") return Results.Json(new { code = "bad_request", message = "accountId is required", traceId }, statusCode: 400);
+    countryCode = countryCode?.Trim().ToUpperInvariant();
+    if (!string.IsNullOrEmpty(countryCode) && (countryCode.Length != 2 || !countryCode.All(char.IsAsciiLetter)))
+        return Results.Json(new { code = "bad_request", message = "countryCode must be an ISO 3166-1 alpha-2 code", traceId }, statusCode: 400);
 
     await using var conn = await Open();
     var account = await FindAccount(conn, null, accountId);
@@ -332,7 +366,10 @@ app.MapPost("/auth/token", async (HttpContext ctx) =>
             ? Results.Json(new { code = "account_disabled", message = "account is disabled", traceId }, statusCode: 403)
             : Results.Json(new { code = "invalid_credentials", message = "unknown account", traceId }, statusCode: 401);
     }
-    var pair = await IssueTokens(conn, null, account, DateTimeOffset.UtcNow);
+    var now = DateTimeOffset.UtcNow;
+    if (account.Role is "promoter" or "admin" && !string.IsNullOrEmpty(countryCode))
+        await AnomalyDetection.Record(conn, accountId, AnomalyDetection.StaffLocation, null, countryCode, now, burstMinimum, impossibleTravelSeconds);
+    var pair = await IssueTokens(conn, null, account, now);
     await WriteAudit(conn, accountId, accountId, "token.issue", "issued", traceId);
     return Results.Json(pair);
 });
@@ -440,6 +477,72 @@ app.MapPost("/accounts/{accountId}/disable", async (HttpContext ctx, string acco
     await tx.CommitAsync();
     await WriteAudit(conn, accountId, "admin", "account.disable", "revoked", traceId);
     return Results.Json(new { accountId, disabled = true, tokenVersion, traceId });
+});
+
+// Internal edge-to-payments observations (ADR-0008 control 5). Responses stay
+// out of the request path: edge queues events after the catalog reply.
+app.MapPost("/internal/security/events", async (HttpContext ctx) =>
+{
+    var traceId = TraceId(ctx);
+    var suppliedKey = ctx.Request.Headers["X-Security-Event-Key"].ToString();
+    if (suppliedKey.Length == 0 || !FixedTimeEquals(suppliedKey, securityEventKey))
+        return Results.Json(new { code = "unauthorized", message = "valid security event key required", traceId }, statusCode: 401);
+
+    string accountId, kind, resourceId, countryCode;
+    DateTimeOffset observedAt;
+    try
+    {
+        using var doc = JsonDocument.Parse(await ReadBody(ctx));
+        var root = doc.RootElement;
+        accountId = root.TryGetProperty("accountId", out var a) ? a.GetString()?.Trim() ?? "" : "";
+        kind = root.TryGetProperty("type", out var k) ? k.GetString() ?? "" : "";
+        resourceId = root.TryGetProperty("resourceId", out var r) ? r.GetString()?.Trim() ?? "" : "";
+        countryCode = root.TryGetProperty("countryCode", out var c) ? c.GetString()?.Trim().ToUpperInvariant() ?? "" : "";
+        observedAt = root.TryGetProperty("observedAt", out var o) && o.TryGetDateTimeOffset(out var parsed) ? parsed : DateTimeOffset.UtcNow;
+    }
+    catch { return Results.Json(new { code = "bad_request", message = "invalid JSON", traceId }, statusCode: 400); }
+
+    if (accountId.Length is < 1 or > 200 || observedAt > DateTimeOffset.UtcNow.AddMinutes(5))
+        return Results.Json(new { code = "bad_request", message = "valid accountId and observedAt are required", traceId }, statusCode: 400);
+    if (kind == AnomalyDetection.UnpublishedRead && (resourceId.Length is < 1 or > 200 || countryCode.Length != 0))
+        return Results.Json(new { code = "bad_request", message = "unpublished_read requires resourceId", traceId }, statusCode: 400);
+    if (kind == AnomalyDetection.StaffLocation && (countryCode.Length != 2 || !countryCode.All(char.IsAsciiLetter) || resourceId.Length != 0))
+        return Results.Json(new { code = "bad_request", message = "staff_location requires an alpha-2 countryCode", traceId }, statusCode: 400);
+    if (kind is not (AnomalyDetection.UnpublishedRead or AnomalyDetection.StaffLocation))
+        return Results.Json(new { code = "bad_request", message = "unknown security event type", traceId }, statusCode: 400);
+
+    await using var conn = await Open();
+    await AnomalyDetection.Record(conn, accountId, kind, resourceId.Length > 0 ? resourceId : null,
+        countryCode.Length > 0 ? countryCode : null, observedAt, burstMinimum, impossibleTravelSeconds);
+    return Results.Json(new { accepted = true, traceId }, statusCode: 202);
+});
+
+app.MapGet("/security/alerts", async (HttpContext ctx, string? accountId) =>
+{
+    var traceId = TraceId(ctx);
+    await using var conn = await Open();
+    var denied = await RequireAdmin(ctx, conn);
+    if (denied is not null) return denied;
+
+    await using var cmd = new NpgsqlCommand(@"
+SELECT alert_id, account_id, rule, details::text, created_at FROM security_alerts
+WHERE @a::text IS NULL OR account_id = @a::text
+ORDER BY created_at DESC LIMIT 200", conn);
+    cmd.Parameters.AddWithValue("a", (object?)accountId ?? DBNull.Value);
+    var rows = new List<object>();
+    await using var reader = await cmd.ExecuteReaderAsync();
+    while (await reader.ReadAsync())
+    {
+        rows.Add(new
+        {
+            alertId = reader.GetGuid(0),
+            accountId = reader.GetString(1),
+            rule = reader.GetString(2),
+            details = JsonDocument.Parse(reader.GetString(3)).RootElement.Clone(),
+            createdAt = reader.GetFieldValue<DateTimeOffset>(4),
+        });
+    }
+    return Results.Json(rows);
 });
 
 app.MapPost("/charges", async (HttpContext ctx) =>

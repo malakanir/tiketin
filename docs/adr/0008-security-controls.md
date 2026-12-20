@@ -59,7 +59,18 @@ Command: `node security/run-security-tests.mjs` → **36/36 checks passed** (sta
 - **Control 3 (non-enumerable ids, drafts 404)**: draft ids are UUIDv7; drafts return `404` to anonymous and authenticated callers; 80 alternating draft/unknown lookups all `404` with median timing difference `0.28 ms` (< 5 ms); 50 guessed ids all `404`.
 - **Control 4 (per-resource authorisation + read auditing)**: valid-but-unauthorised `GET /payments/audit/{chargeId}` → `403`, owner read returns `200` with the `forbidden` row plus its own `allowed` read row; unauthorised refund → `403` + audit row; promoter reading another promoter's settlement → `403` + audit row; unknown audit resource → `404`. `settlements`, `audit`, `refunds` require a bearer token; `/auth/token`, `/accounts`, `/auth/refresh` are documented in `contracts/openapi/payments.yaml`.
 - **Control 6 (log scrubbing)**: 848 sampled lines from the four service containers contained none of the run's access/refresh tokens, no JWT-shaped strings and no refresh-token dumps.
-- **Gaps, stated plainly**: control 5 (anomaly alerts) is not built; `/auth/token` is a development credential exchange with no password/OIDC/MFA, and `POST /payments/charges` still trusts the caller-supplied `accountId`; the deliberately vulnerable branch and CI workflow for this suite are not created yet (the suite is a local script on the same stack as `smoke-e2e.mjs`).
+- **Gaps, stated plainly**: `/auth/token` is a development credential exchange with no password/OIDC/MFA, and `POST /payments/charges` still trusts the caller-supplied `accountId`; anomaly attribution uses the same development `X-Account-Id` signal and is not proof of caller identity. The deliberately vulnerable branch is not created yet. CI wiring is defined locally in `.github/workflows/security.yml`, with no remote run recorded here.
+
+### Recorded run — 2026-12-20
+
+Command: `node security/run-security-tests.mjs` → **43/43 checks passed**, including all previous controls plus control 5.
+
+- **Enumeration bursts**: distinct `404` catalog-event reads reported asynchronously by edge are counted over a sliding 10-minute window. At the default threshold of 10, a count exceeding the account's stored historical maximum inserts one deduplicated `unpublished_resource_burst` alert; the test alert was visible in **28 ms** and three below-threshold reads produced no alert.
+- **Impossible travel**: consecutive promoter/admin token exchanges from different ISO country codes less than two hours apart insert an `impossible_travel` alert; the US → JP test alert was visible in **3 ms**. Country codes are coarse signals for a development heuristic, not proof of physical travel.
+- **Alert access and ingestion**: alert reads require an admin key or admin bearer token; edge-to-payments event ingestion requires a separate shared internal key. Events, per-account baselines and alerts are persisted in payments.
+- **Regression evidence**: draft/unknown median timing difference remained **0.02 ms** (< 5 ms); control 6 scanned **797 log lines** with no tokens or refresh secrets; all 38 catalog tests still passed.
+- **Portability fix**: shell entrypoints are pinned to LF in `.gitattributes` and normalized in the catalog Dockerfile after a Windows CRLF checkout initially prevented catalog startup.
+- The GitHub Actions security workflow is added but has not been run remotely from this local worktree.
 
 ## References
 

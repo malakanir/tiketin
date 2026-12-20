@@ -1,0 +1,63 @@
+name: security
+
+on:
+  push:
+    paths:
+      - 'services/**'
+      - 'contracts/**'
+      - 'security/**'
+      - 'docker-compose.yml'
+      - '.github/workflows/security.yml'
+  pull_request:
+    paths:
+      - 'services/**'
+      - 'contracts/**'
+      - 'security/**'
+      - 'docker-compose.yml'
+      - '.github/workflows/security.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  adr-0008:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build and start the composed stack
+        run: docker compose --profile apps up -d --build
+        env:
+          SEED_DEMO: '1'
+
+      - name: Wait for edge and catalog readiness
+        shell: bash
+        run: |
+          ready=0
+          for attempt in {1..60}; do
+            if curl -fsS http://localhost:8000/health/ready && curl -fsS http://localhost:8001/health/ready; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" -ne 1 ]; then
+            docker compose logs --tail 150
+            exit 1
+          fi
+
+      - name: Run ADR-0008 regression suite
+        run: node security/run-security-tests.mjs
+
+      - name: Show service logs after failure
+        if: failure()
+        run: docker compose logs --tail 200
+
+      - name: Stop stack and remove test data
+        if: always()
+        run: docker compose down -v --remove-orphans

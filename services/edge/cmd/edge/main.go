@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"net/http"
 	"os"
 	"regexp"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"github.com/ticketing-engine/edge/internal/admission"
+	"github.com/ticketing-engine/edge/internal/anomaly"
 	"github.com/ticketing-engine/edge/internal/availability"
 	"github.com/ticketing-engine/edge/internal/proxy"
 	"github.com/ticketing-engine/edge/internal/ratelimit"
@@ -44,6 +46,8 @@ func main() {
 	catalogURL := strings.TrimRight(env("CATALOG_URL", "http://localhost:8001"), "/")
 	inventoryURL := strings.TrimRight(env("INVENTORY_URL", "http://localhost:8002"), "/")
 	paymentsURL := strings.TrimRight(env("PAYMENTS_URL", "http://localhost:8003"), "/")
+	securityEvents := anomaly.New(paymentsURL+"/internal/security/events", env("SECURITY_EVENT_KEY", "dev-security-event-key"))
+	defer securityEvents.Close()
 	redisURL := env("REDIS_URL", "redis://localhost:6379")
 	rateLimit, err := strconv.ParseInt(env("EDGE_RATE_LIMIT_PER_SECOND", "1"), 10, 64)
 	if err != nil || rateLimit < 1 {
@@ -227,7 +231,18 @@ func main() {
 	})
 	app.All("/catalog/*", func(c *fiber.Ctx) error {
 		upstream := "/" + strings.TrimPrefix(c.Params("*"), "/")
-		return catalogProxy.Forward(c, upstream)
+		err := catalogProxy.Forward(c, upstream)
+		resourceID := strings.TrimPrefix(upstream, "/events/")
+		if err == nil && c.Method() == http.MethodGet && c.Response().StatusCode() == fiber.StatusNotFound &&
+			resourceID != upstream && uuidSegment.MatchString(resourceID) && c.Get("X-Account-Id") != "" {
+			securityEvents.Observe(anomaly.Event{
+				AccountID:  c.Get("X-Account-Id"),
+				Type:       "unpublished_read",
+				ResourceID: resourceID,
+				ObservedAt: time.Now().UTC(),
+			})
+		}
+		return err
 	})
 
 	// Admin endpoints are dev-only and not part of the public surface: never
