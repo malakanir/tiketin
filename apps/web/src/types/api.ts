@@ -26,6 +26,8 @@ export interface Event {
 }
 
 export interface Hold {
+  /** Short-lived payment credential issued with admission. Never logged. */
+  paymentToken?: string
   holdId: string
   state: HoldState
   eventId: string

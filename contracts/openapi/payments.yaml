@@ -10,7 +10,8 @@ servers:
 paths:
   /charges:
     post:
-      summary: Charge for a hold
+      summary: Charge for a hold as the authenticated buyer
+      security: [ { bearerAuth: [] } ]
       parameters:
         - name: Idempotency-Key
           in: header
@@ -22,14 +23,15 @@ paths:
           application/json:
             schema:
               type: object
-              required: [holdId, accountId, amountMinor, currency]
+              required: [holdId, amountMinor, currency]
               properties:
                 holdId: { type: string }
-                accountId: { type: string }
                 amountMinor: { type: integer, description: Integer minor units, never float }
                 currency: { type: string, enum: [IDR, USD, EUR] }
       responses:
         '201': { description: Charged }
+        '401': { description: Missing, invalid, or revoked buyer token }
+        '403': { description: The token subject is not a buyer }
         '402': { description: Declined }
         '409': { description: Duplicate idempotency key with different payload }
 

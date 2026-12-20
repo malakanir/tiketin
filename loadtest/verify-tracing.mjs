@@ -116,8 +116,8 @@ async function main() {
   check('booking: hold created', hold.status === 201, `status ${hold.status}, ${hold.text.slice(0, 120)}`);
 
   const charge = await req('POST', `${EDGE}/payments/charges`, {
-    headers: { traceparent, 'Idempotency-Key': `trace-charge-${event}` },
-    body: { holdId: hold.json?.holdId, accountId: 'trace-buyer', amountMinor: 350000, currency: 'IDR' },
+    headers: { traceparent, 'Idempotency-Key': `trace-charge-${event}`, Authorization: `Bearer ${adm.json.paymentToken}` },
+    body: { holdId: hold.json?.holdId, amountMinor: 350000, currency: 'IDR' },
   });
   check('booking: charge succeeded (payments auto-confirms hold)', charge.status === 201, `status ${charge.status}`);
 
@@ -171,7 +171,7 @@ async function main() {
       Boolean(invConfirmFromPayments),
       invConfirmFromPayments ? invConfirmFromPayments.operationName : 'not found');
 
-    const chargeSpan = booking.spans.find((s) => serviceOf(booking, s) === 'payments' && tagValue(s, 'span.kind') === 'server');
+    const chargeSpan = booking.spans.find((s) => serviceOf(booking, s) === 'payments' && tagValue(s, 'span.kind') === 'server' && ['POST /charges', 'http post /charges'].includes(s.operationName));
     check('booking trace includes payments charge span', Boolean(chargeSpan), chargeSpan ? chargeSpan.operationName : 'none');
 
     const catalogSpan = booking.spans.find((s) => serviceOf(booking, s) === 'catalog' && /GET \/events\/:id/.test(s.operationName));
@@ -200,9 +200,13 @@ async function main() {
   });
   check('decline: hold created', hold2.status === 201, `status ${hold2.status}`);
 
+  const declineAdm = await req('POST', `${EDGE}/admission?eventId=${event2}`, {
+    headers: { traceparent: declineTp, 'X-Account-Id': account },
+  });
+
   const declined = await req('POST', `${EDGE}/payments/charges`, {
-    headers: { traceparent: declineTp, 'Idempotency-Key': `decline-charge-${event2}` },
-    body: { holdId: hold2.json?.holdId, accountId: account, amountMinor: 350000, currency: 'IDR' },
+    headers: { traceparent: declineTp, 'Idempotency-Key': `decline-charge-${event2}`, Authorization: `Bearer ${declineAdm.json?.paymentToken}` },
+    body: { holdId: hold2.json?.holdId, amountMinor: 350000, currency: 'IDR' },
   });
   check('decline: charge returns 402 declined', declined.status === 402 && declined.json?.code === 'declined',
     `status ${declined.status}, code ${declined.json?.code}`);
@@ -216,7 +220,7 @@ async function main() {
   check('decline trace found in Jaeger', Boolean(decline), `trace ${declineTrace}`);
   if (decline) {
     const releaseSpan = decline.spans.find((s) => serviceOf(decline, s) === 'inventory' && /\/release$/.test(s.operationName));
-    const chargeSpan = decline.spans.find((s) => serviceOf(decline, s) === 'payments' && tagValue(s, 'span.kind') === 'server');
+    const chargeSpan = decline.spans.find((s) => serviceOf(decline, s) === 'payments' && tagValue(s, 'span.kind') === 'server' && ['POST /charges', 'http post /charges'].includes(s.operationName));
     check('decline trace shows compensation release in the same trace as the failed charge',
       Boolean(releaseSpan && chargeSpan), summarize(decline));
     if (releaseSpan && chargeSpan) {

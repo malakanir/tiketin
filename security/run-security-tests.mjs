@@ -313,7 +313,7 @@ async function main() {
     const adminTokens = await tokenFor(acc.admin);
 
     const charge = await req('POST', `${EDGE}/payments/charges`, {
-      headers: { 'Idempotency-Key': `sec-charge-${TS}` },
+      headers: { ...bearer(buyerBTokens.accessToken), 'Idempotency-Key': `sec-charge-${TS}` },
       body: { holdId: `hold-sec-${TS}`, accountId: acc.buyerB, amountMinor: 125_000, currency: 'IDR' },
     });
     const chargeId = charge.json?.chargeId;
@@ -372,13 +372,30 @@ async function main() {
 
     // Payments refund/charge audit rows also carry trace ids (sanity on trace propagation).
     const traceRes = await req('POST', `${EDGE}/payments/charges`, {
-      headers: { 'Idempotency-Key': `sec-charge-trace-${TS}`, traceparent: `00-${'ab'.repeat(16)}-${'cd'.repeat(8)}-01` },
+      headers: { ...bearer(buyerBTokens.accessToken), 'Idempotency-Key': `sec-charge-trace-${TS}`, traceparent: `00-${'ab'.repeat(16)}-${'cd'.repeat(8)}-01` },
       body: { holdId: `hold-sec-trace-${TS}`, accountId: acc.buyerB, amountMinor: 50_000, currency: 'IDR' },
     });
     check('security_control4_audited_charge_echoes_trace_id_header',
       traceRes.status === 201 && traceRes.headers.get('x-trace-id') === 'ab'.repeat(16),
       `status ${traceRes.status}, x-trace-id ${traceRes.headers.get('x-trace-id')}`);
   }
+
+  // Buyer charges use the verified JWT subject; accountId in JSON is ignored.
+  const buyerCharge = (await createAccount({ role: 'buyer' })).accountId;
+  const buyerToken = (await tokenFor(buyerCharge)).accessToken;
+  const staffToken = (await tokenFor(acc.admin)).accessToken;
+  const chargePath = `${EDGE}/payments/charges`;
+  const chargeKey = `buyer-${Date.now()}`;
+  const chargeBody = { holdId: crypto.randomUUID(), accountId: acc.admin, amountMinor: 250000, currency: 'IDR' };
+  const unauthenticatedCharge = await req('POST', chargePath, { headers: { 'Idempotency-Key': chargeKey }, body: chargeBody });
+  check('security_control4_charge_without_bearer_is_unauthorized', unauthenticatedCharge.status === 401);
+  const staffCharge = await req('POST', chargePath, { headers: { ...bearer(staffToken), 'Idempotency-Key': `staff-${Date.now()}` }, body: chargeBody });
+  check('security_control4_staff_token_cannot_be_buyer_charge_identity', staffCharge.status === 403);
+  const buyerChargeResult = await req('POST', chargePath, { headers: { ...bearer(buyerToken), 'Idempotency-Key': chargeKey }, body: chargeBody });
+  check('security_control4_charge_subject_not_json_account_id', buyerChargeResult.status === 201 && buyerChargeResult.json?.accountId === buyerCharge, `status ${buyerChargeResult.status}, account ${buyerChargeResult.json?.accountId}`);
+  const { accountId: _ignoredAccountId, ...replayBody } = chargeBody;
+  const buyerReplay = await req('POST', chargePath, { headers: { ...bearer(buyerToken), 'Idempotency-Key': chargeKey }, body: replayBody });
+  check('security_control4_charge_replay_ignores_account_id_field', buyerReplay.status === 201 && buyerReplay.json?.chargeId === buyerChargeResult.json?.chargeId, `status ${buyerReplay.status}`);
 
   // ---------------- control 5: enumeration + impossible-travel alerts
   {

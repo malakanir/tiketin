@@ -59,7 +59,8 @@ Command: `node security/run-security-tests.mjs` → **36/36 checks passed** (sta
 - **Control 3 (non-enumerable ids, drafts 404)**: draft ids are UUIDv7; drafts return `404` to anonymous and authenticated callers; 80 alternating draft/unknown lookups all `404` with median timing difference `0.28 ms` (< 5 ms); 50 guessed ids all `404`.
 - **Control 4 (per-resource authorisation + read auditing)**: valid-but-unauthorised `GET /payments/audit/{chargeId}` → `403`, owner read returns `200` with the `forbidden` row plus its own `allowed` read row; unauthorised refund → `403` + audit row; promoter reading another promoter's settlement → `403` + audit row; unknown audit resource → `404`. `settlements`, `audit`, `refunds` require a bearer token; `/auth/token`, `/accounts`, `/auth/refresh` are documented in `contracts/openapi/payments.yaml`.
 - **Control 6 (log scrubbing)**: 848 sampled lines from the four service containers contained none of the run's access/refresh tokens, no JWT-shaped strings and no refresh-token dumps.
-- **Gaps, stated plainly**: `/auth/token` is a development credential exchange with no password/OIDC/MFA, and `POST /payments/charges` still trusts the caller-supplied `accountId`; anomaly attribution uses the same development `X-Account-Id` signal and is not proof of caller identity. The deliberately vulnerable branch is not created yet. CI wiring is defined locally in `.github/workflows/security.yml`, with no remote run recorded here.
+- **Charge identity**: `POST /charges` authenticates every buyer with a payments-issued access token. Account ownership for the charge comes only from the verified `sub`; `accountId` in JSON is ignored and idempotency is scoped to the authenticated account. Edge obtains these tokens through the key-authenticated `/internal/buyer-token` route, explicitly enabled by `DEV_BUYER_IDENTITY_ENABLED=1` for local development. The bootstrap creates only buyer accounts; production OIDC/MFA is still outstanding.
+- **Gaps, stated plainly**: `/auth/token` is a development credential exchange with no password/OIDC/MFA, and local buyer identities are still self-selected pseudonyms; anomaly attribution uses the same development `X-Account-Id` signal and is not proof of caller identity. The deliberately vulnerable branch is not created yet. CI wiring is defined locally in `.github/workflows/security.yml`, with no remote run recorded here.
 
 ### Recorded run — 2026-12-20
 
@@ -71,6 +72,10 @@ Command: `node security/run-security-tests.mjs` → **43/43 checks passed**, inc
 - **Regression evidence**: draft/unknown median timing difference remained **0.02 ms** (< 5 ms); control 6 scanned **797 log lines** with no tokens or refresh secrets; all 38 catalog tests still passed.
 - **Portability fix**: shell entrypoints are pinned to LF in `.gitattributes` and normalized in the catalog Dockerfile after a Windows CRLF checkout initially prevented catalog startup.
 - The GitHub Actions security workflow is added but has not been run remotely from this local worktree.
+
+### Buyer identity validation - 2026-12-20
+
+Security **47/47**, end-to-end smoke **31/31**, tracing **23/23**; edge Go tests and React typecheck pass. Verified-subject charge ownership and the decline-compensation parent link are covered. Local buyer bootstrap remains development-only.
 
 ## References
 

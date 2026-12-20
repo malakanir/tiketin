@@ -1,17 +1,18 @@
 import { useState } from 'react'
 import type { Hold } from '../types/api'
-import { accountId, ApiError } from '../api/client'
+import { ApiError } from '../api/client'
 
 interface Props {
   hold: Hold
   sectionName: string
+  paymentToken: string
   onPaid: () => void
   onRelease: () => void
 }
 
 const PRICE_PER_TICKET_MINOR = 250_000
 
-export function Checkout({ hold, sectionName, onPaid, onRelease }: Props) {
+export function Checkout({ hold, paymentToken, sectionName, onPaid, onRelease }: Props) {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -28,10 +29,10 @@ export function Checkout({ hold, sectionName, onPaid, onRelease }: Props) {
         headers: {
           'Content-Type': 'application/json',
           'Idempotency-Key': key,
+          Authorization: `Bearer ${paymentToken}`,
         },
         body: JSON.stringify({
           holdId: hold.holdId,
-          accountId: accountId(),
           amountMinor: total,
           currency: 'IDR',
         }),
@@ -42,6 +43,13 @@ export function Checkout({ hold, sectionName, onPaid, onRelease }: Props) {
         throw new ApiError(res.status, 'charge_failed', `Charge failed (${res.status}).`)
       }
 
+      // Verify the payment-driven saga has made the seat SOLD. Retrying keeps
+      // the same charge key, so a retry cannot result in a second charge.
+      const confirmed = await fetch(`/api/inventory/holds/${hold.holdId}/confirm`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': `confirm-${hold.holdId}`, Authorization: `Bearer ${paymentToken}` },
+      })
+      if (!confirmed.ok) throw new ApiError(confirmed.status, 'settle_pending', 'Payment recorded. Settlement has not completed; retry safely.')
       onPaid()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Charge failed.')

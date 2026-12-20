@@ -54,7 +54,7 @@ export function App() {
     if (!eventId || !sectionId) return
     setNotice(null)
     try {
-      const { token } = await admission.mutateAsync()
+      const { token, paymentToken } = await admission.mutateAsync()
       const hold = await acquire.mutateAsync({
         eventId,
         sectionId,
@@ -63,7 +63,7 @@ export function App() {
         // One key per purchase attempt; a retry inside this call reuses it.
         idempotencyKey: crypto.randomUUID(),
       })
-      setPhase({ kind: 'holding', hold })
+      setPhase({ kind: 'holding', hold: { ...hold, paymentToken } })
     } catch (err) {
       if (!(err instanceof ApiError)) {
         setNotice('Something went wrong. Try again.')
@@ -161,6 +161,7 @@ export function App() {
               {phase.kind === 'holding' ? (
                 <Checkout
                   hold={phase.hold}
+                  paymentToken={phase.hold.paymentToken ?? ''}
                   sectionName={selectedSection?.name ?? 'Section'}
                   onPaid={() => setPhase({ kind: 'paid', hold: phase.hold })}
                   onRelease={cancelHold}

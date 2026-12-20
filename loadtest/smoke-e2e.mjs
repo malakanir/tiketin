@@ -105,21 +105,33 @@ async function main() {
 
   // 7. charge then confirm hold -> SOLD
   await sleep(1100);
-  const charge = await req('POST', `${EDGE}/payments/charges`, {
-    headers: { 'Idempotency-Key': `e2e-charge-${EVENT}-1` },
+  const unauthenticatedCharge = await req('POST', `${EDGE}/payments/charges`, {
+    headers: { 'Idempotency-Key': `e2e-unauth-${EVENT}` },
     body: { holdId: h1.json.holdId, accountId: 'acc-1', amountMinor: 350000, currency: 'IDR' },
+  })
+  check('charge requires a buyer bearer token', unauthenticatedCharge.status === 401, `status ${unauthenticatedCharge.status}`)
+  const adm2Early = await req('POST', `${EDGE}/admission?eventId=${EVENT}`, { headers: { 'X-Account-Id': 'acc-2' } });
+  const spoofedCharge = await req('POST', `${EDGE}/payments/charges`, {
+    headers: { 'Idempotency-Key': `e2e-spoof-${EVENT}`, Authorization: `Bearer ${adm2Early.json.paymentToken}` },
+    body: { holdId: h1.json.holdId, accountId: 'acc-1', amountMinor: 350000, currency: 'IDR' },
+  })
+  check('charge ignores body accountId and uses the token subject', spoofedCharge.status === 201 && spoofedCharge.json?.accountId === 'acc-2', `status ${spoofedCharge.status}`)
+
+  const charge = await req('POST', `${EDGE}/payments/charges`, {
+    headers: { 'Idempotency-Key': `e2e-charge-${EVENT}-1`, Authorization: `Bearer ${adm.json.paymentToken}` },
+    body: { holdId: h1.json.holdId, amountMinor: 350000, currency: 'IDR' },
   });
   check('POST /payments/charges -> 201', charge.status === 201 && charge.json?.status === 'SUCCEEDED',
     `status ${charge.status}, body ${charge.text.slice(0, 140)}`);
   const charge2 = await req('POST', `${EDGE}/payments/charges`, {
-    headers: { 'Idempotency-Key': `e2e-charge-${EVENT}-1` },
-    body: { holdId: h1.json.holdId, accountId: 'acc-1', amountMinor: 350000, currency: 'IDR' },
+    headers: { 'Idempotency-Key': `e2e-charge-${EVENT}-1`, Authorization: `Bearer ${adm.json.paymentToken}` },
+    body: { holdId: h1.json.holdId, amountMinor: 350000, currency: 'IDR' },
   });
   check('charge replay returns same chargeId', charge2.status === 201 && charge2.json?.chargeId === charge.json?.chargeId,
     `status ${charge2.status}`);
 
   const conf = await req('POST', `${EDGE}/inventory/holds/${h1.json.holdId}/confirm`, {
-    headers: { 'Idempotency-Key': `e2e-confirm-${EVENT}-1` },
+    headers: { 'Idempotency-Key': `e2e-confirm-${EVENT}-1`, Authorization: `Bearer ${adm.json.paymentToken}` },
   });
   check('confirm hold -> 200 SOLD', conf.status === 200 && conf.json?.state === 'SOLD',
     `status ${conf.status}, body ${conf.text.slice(0, 140)}`);

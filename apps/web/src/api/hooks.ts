@@ -55,7 +55,7 @@ export function useAcquireHold() {
 export function useAdmission(eventId: string) {
   return useMutation({
     mutationFn: () =>
-      apiFetch<{ token: string }>(`/admission?eventId=${eventId}`, {
+      apiFetch<{ token: string; paymentToken: string }>(`/admission?eventId=${eventId}`, {
         method: 'POST',
         headers: { 'X-Account-Id': accountId() },
       }),

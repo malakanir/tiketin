@@ -339,6 +339,35 @@ app.MapPost("/accounts", async (HttpContext ctx) =>
     return Results.Json(new { accountId, role, promoterId, traceId }, statusCode: 201);
 });
 
+app.MapPost("/internal/buyer-token", async (HttpContext ctx) =>
+{
+    var traceId = TraceId(ctx);
+    if (Environment.GetEnvironmentVariable("DEV_BUYER_IDENTITY_ENABLED") != "1")
+        return Results.Json(new { code = "not_found", message = "not found", traceId }, statusCode: 404);
+    if (!FixedTimeEquals(ctx.Request.Headers["X-Security-Event-Key"].ToString(), securityEventKey))
+        return Results.Json(new { code = "unauthorized", message = "internal key required", traceId }, statusCode: 401);
+    var accountId = ctx.Request.Headers["X-Account-Id"].ToString().Trim();
+    if (accountId.Length is < 1 or > 200)
+        return Results.Json(new { code = "bad_request", message = "valid X-Account-Id required", traceId }, statusCode: 400);
+    await using var conn = await Open();
+    await using var tx = await conn.BeginTransactionAsync();
+    var existingAccount = await FindAccount(conn, tx, accountId);
+    await using (var create = new NpgsqlCommand("INSERT INTO accounts (account_id, role) VALUES (@a, 'buyer') ON CONFLICT (account_id) DO NOTHING", conn, tx))
+    {
+        create.Parameters.AddWithValue("a", accountId);
+        await create.ExecuteNonQueryAsync();
+    }
+    var account = await FindAccount(conn, tx, accountId);
+    if (existingAccount is null)
+        await WriteAudit(conn, accountId, "edge", "account.bootstrap", "allowed", traceId);
+    if (account is null || account.Role != "buyer" || account.Disabled)
+        return Results.Json(new { code = "forbidden", message = "active buyer account required", traceId }, statusCode: 403);
+    var accessToken = Jwt.IssueAccessToken(jwtSecret, account, DateTimeOffset.UtcNow);
+    await tx.CommitAsync();
+    await WriteAudit(conn, accountId, "edge", "buyer.token.issue", "issued", traceId);
+    return Results.Ok(new { accessToken, tokenType = "Bearer", expiresIn = Jwt.AccessTtlSeconds });
+});
+
 app.MapPost("/auth/token", async (HttpContext ctx) =>
 {
     var traceId = TraceId(ctx);
@@ -548,37 +577,41 @@ ORDER BY created_at DESC LIMIT 200", conn);
 app.MapPost("/charges", async (HttpContext ctx) =>
 {
     var traceId = (string)ctx.Items["traceId"]!;
+    await using var conn = await Open();
+    var (account, authFailure) = await Authenticate(ctx, conn);
+    if (authFailure is not null) return authFailure;
+    if (account!.Role != "buyer")
+        return Results.Json(new { code = "forbidden", message = "buyer role required", traceId }, statusCode: 403);
+    var accountId = account.AccountId;
     var key = ctx.Request.Headers["Idempotency-Key"].ToString();
     if (string.IsNullOrWhiteSpace(key))
         return Results.Json(new { code = "bad_request", message = "Idempotency-Key is required", traceId }, statusCode: 400);
 
     using var reader = new StreamReader(ctx.Request.Body);
     var raw = await reader.ReadToEndAsync();
-    var hash = Sha256(raw.Trim());
+    // Scope keys to the verified subject, not a caller-supplied account field.
     JsonDocument doc;
     try { doc = JsonDocument.Parse(raw); }
     catch { return Results.Json(new { code = "bad_request", message = "invalid JSON", traceId }, statusCode: 400); }
     var root = doc.RootElement;
     var holdId = root.TryGetProperty("holdId", out var h) ? h.GetString() ?? "" : "";
-    var accountId = root.TryGetProperty("accountId", out var a) ? a.GetString() ?? "" : "";
     var amount = root.TryGetProperty("amountMinor", out var am) && am.TryGetInt64(out var v) ? v : 0;
     var currency = root.TryGetProperty("currency", out var c) ? c.GetString() ?? "" : "";
-    if (holdId == "" || accountId == "" || amount <= 0 || currency is not ("IDR" or "USD" or "EUR"))
-        return Results.Json(new { code = "bad_request", message = "holdId, accountId, amountMinor, currency required", traceId }, statusCode: 400);
+    if (holdId == "" || amount <= 0 || currency is not ("IDR" or "USD" or "EUR"))
+        return Results.Json(new { code = "bad_request", message = "holdId, amountMinor, currency required", traceId }, statusCode: 400);
+    var hash = Sha256(accountId + "\n" + holdId + "\n" + amount + "\n" + currency);
     Activity.Current?.SetTag("hold_id", holdId).SetTag("account_id", accountId);
 
-    await using var conn = await Open();
     await using var tx = await conn.BeginTransactionAsync();
     await using (var gate = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended(@k, 0))", conn, tx))
     {
-        gate.Parameters.AddWithValue("k", "POST /charges:" + key);
+        gate.Parameters.AddWithValue("k", $"POST /charges:{accountId}:{key}");
         await gate.ExecuteNonQueryAsync();
     }
-
     await using (var existing = new NpgsqlCommand(
         "SELECT request_hash, status_code, response_body FROM idempotency_keys WHERE key = @k AND endpoint = 'POST /charges' FOR UPDATE", conn, tx))
     {
-        existing.Parameters.AddWithValue("k", key);
+        existing.Parameters.AddWithValue("k", $"{accountId}:{key}");
         await using var r = await existing.ExecuteReaderAsync();
         if (await r.ReadAsync())
         {
@@ -619,7 +652,7 @@ app.MapPost("/charges", async (HttpContext ctx) =>
     await using (var idem = new NpgsqlCommand(
         "INSERT INTO idempotency_keys (key, endpoint, request_hash, status_code, response_body) VALUES (@k, 'POST /charges', @h, @s, @b)", conn, tx))
     {
-        idem.Parameters.AddWithValue("k", key);
+        idem.Parameters.AddWithValue("k", $"{accountId}:{key}");
         idem.Parameters.AddWithValue("h", hash);
         idem.Parameters.AddWithValue("s", statusCode);
         idem.Parameters.AddWithValue("b", responseJson);

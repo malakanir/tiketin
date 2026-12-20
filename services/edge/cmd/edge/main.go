@@ -23,6 +23,7 @@ import (
 	"github.com/ticketing-engine/edge/internal/admission"
 	"github.com/ticketing-engine/edge/internal/anomaly"
 	"github.com/ticketing-engine/edge/internal/availability"
+	"github.com/ticketing-engine/edge/internal/buyer"
 	"github.com/ticketing-engine/edge/internal/proxy"
 	"github.com/ticketing-engine/edge/internal/ratelimit"
 	"github.com/ticketing-engine/edge/internal/telemetry"
@@ -47,6 +48,7 @@ func main() {
 	inventoryURL := strings.TrimRight(env("INVENTORY_URL", "http://localhost:8002"), "/")
 	paymentsURL := strings.TrimRight(env("PAYMENTS_URL", "http://localhost:8003"), "/")
 	securityEvents := anomaly.New(paymentsURL+"/internal/security/events", env("SECURITY_EVENT_KEY", "dev-security-event-key"))
+	buyerTokens := buyer.New(paymentsURL+"/internal/buyer-token", env("SECURITY_EVENT_KEY", "dev-security-event-key"), os.Getenv("DEV_BUYER_IDENTITY_ENABLED") == "1")
 	defer securityEvents.Close()
 	redisURL := env("REDIS_URL", "redis://localhost:6379")
 	rateLimit, err := strconv.ParseInt(env("EDGE_RATE_LIMIT_PER_SECOND", "1"), 10, 64)
@@ -150,6 +152,10 @@ func main() {
 		if accountID == "" {
 			accountID = "anonymous"
 		}
+		paymentToken, buyerErr := buyerTokens.Issue(c.UserContext(), accountID)
+		if buyerErr != nil {
+			return writeError(c, fiber.StatusServiceUnavailable, "identity_unavailable", "buyer identity unavailable")
+		}
 		token, claims, err := admission.Issue(secret, eventID, accountID, time.Now(), ttl)
 		if err != nil {
 			return writeError(c, fiber.StatusInternalServerError, "internal_error", "could not issue admission token")
@@ -160,10 +166,11 @@ func main() {
 			attribute.Int64("admission.band", claims.Band),
 		)
 		return c.JSON(fiber.Map{
-			"token":     token,
-			"eventId":   claims.EventID,
-			"band":      claims.Band,
-			"expiresAt": time.Unix(claims.Exp, 0).UTC().Format(time.RFC3339),
+			"token":        token,
+			"paymentToken": paymentToken,
+			"eventId":      claims.EventID,
+			"band":         claims.Band,
+			"expiresAt":    time.Unix(claims.Exp, 0).UTC().Format(time.RFC3339),
 		})
 	}
 	app.Get("/admission", admissionHandler)
@@ -298,6 +305,9 @@ func main() {
 		return inventoryProxy.Forward(c, "/")
 	})
 	app.All("/inventory/*", func(c *fiber.Ctx) error {
+		if c.Get("Authorization") != "" {
+			c.Request().Header.Set("Authorization", c.Get("Authorization"))
+		}
 		return inventoryProxy.Forward(c, "/"+strings.TrimPrefix(c.Params("*"), "/"))
 	})
 
