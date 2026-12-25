@@ -3,6 +3,7 @@ name: security
 on:
   push:
     paths:
+      - 'apps/web/**'
       - 'services/**'
       - 'contracts/**'
       - 'security/**'
@@ -10,6 +11,7 @@ on:
       - '.github/workflows/security.yml'
   pull_request:
     paths:
+      - 'apps/web/**'
       - 'services/**'
       - 'contracts/**'
       - 'security/**'
@@ -29,6 +31,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: Install web dependencies
+        working-directory: apps/web
+        run: npm ci
+      - name: Test the public browser OIDC protocol
+        working-directory: apps/web
+        run: npm test
+      - name: Typecheck and build the browser application
+        working-directory: apps/web
+        run: npm run typecheck && npm run build
 
       - name: Build and start the composed stack
         run: docker compose --profile apps up -d --build
@@ -53,6 +65,9 @@ jobs:
 
       - name: Run ADR-0008 regression suite
         run: node security/run-security-tests.mjs
+
+      - name: Verify external OIDC and operator MFA policy
+        run: node security/verify-oidc.mjs
 
       - name: Show service logs after failure
         if: failure()

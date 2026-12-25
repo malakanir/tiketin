@@ -1,6 +1,7 @@
 export type SectionMode = 'GA' | 'ASSIGNED'
 
-export type EventState = 'DRAFT' | 'SCHEDULED' | 'ON_SALE' | 'SOLD_OUT' | 'CLOSED'
+export type EventState =
+  'DRAFT' | 'SCHEDULED' | 'ON_SALE' | 'SOLD_OUT' | 'CLOSED'
 
 export type HoldState = 'HELD' | 'SOLD' | 'RELEASED' | 'EXPIRED'
 
@@ -26,6 +27,8 @@ export interface Event {
 }
 
 export interface Hold {
+  /** Client navigation hint; payments independently resolves hold ownership. */
+  accountId?: string
   /** Short-lived payment credential issued with admission. Never logged. */
   paymentToken?: string
   holdId: string

@@ -20,7 +20,7 @@ The suite uses Node 22+ built-ins only. Every check name starts with `security_`
 
 ## Implemented surfaces
 
-- `payments` identity: `POST /accounts` (admin), `POST /auth/token` (local credential exchange for a known account id — **no password/OIDC yet**), `POST /auth/refresh`, `POST /accounts/{id}/disable`. Tables: `accounts`, `refresh_tokens`.
+- `payments` identity: development `/auth/token` pseudonym exchange; opt-in external OIDC with issuer/audience/asymmetric JWKS validation, MFA for operators, account/promoter binding, and suppression of development routes. See [ADR-0012](../docs/adr/0012-external-oidc.md).
 - `payments` private reads: `GET /promoters/{promoterId}/settlements` (promoter of that id or admin), `GET /audit/{resourceId}` (admin, owner, or owning promoter), `POST /refunds` (admin or owning promoter). Reads and forbidden attempts write `audit_log`.
 - `edge`: hold acquisition requires a valid `X-Admission-Token` bound to the path event and stated account before rate limiting/proxying.
 - Anomaly detection: edge asynchronously reports `404` event reads carrying `X-Account-Id` to payments over an internal shared-key endpoint. Payments stores event and alert data and applies the burst and staff-location rules. `GET /payments/security/alerts` accepts `X-Admin-Key` or an admin bearer token. The catalog response and timing are unchanged. `SECURITY_BURST_MIN_RESOURCES` (default 10) and `SECURITY_IMPOSSIBLE_TRAVEL_SECONDS` (default 7200) configure the rules. Country codes are coarse location signals, not GPS or proof of travel.
@@ -31,8 +31,14 @@ Admission optionally issues a short-lived payments bearer token alongside the in
 
 Bootstrap is forced only on the local Compose profile by `DEV_BUYER_IDENTITY_ENABLED=1`; it creates local buyer pseudonyms. It is not an OIDC login or a production identity provider.
 
+## External OIDC/MFA
+
+Run `node security/verify-oidc.mjs` after the original security suite. It generates an ephemeral RSA provider fixture, switches payments, edge, and inventory to the OIDC fixture, verifies token signatures/policy, checkout ownership and token/private-key log exclusion, then restores development for all three services. It uses real local services, not a hosted identity provider.
+
+The React client implements Authorization Code + S256 PKCE using `oidc-client-ts`. Its `npm test` exercises the official request/callback APIs against a local mock discovery/JWKS/token provider, including state, nonce, PKCE, replay, and expired-session handling; `npm run typecheck` checks implementation and tests. This is not browser automation or hosted-provider validation. Access-token signature/policy enforcement stays in payments. See [ADR-0012](../docs/adr/0012-external-oidc.md).
+
 ## Not built yet
 
 
 - Control 7's deliberately vulnerable branch; the security workflow is defined in `.github/workflows/security.yml`.
-- Real operator identity (password/OIDC/MFA) ? `/auth/token` is a dev-only exchange. Buyer bootstrap is local-only pseudonymous identity; anomaly attribution's `X-Account-Id` is only a development signal.
+- Hosted IdP enrollment/user-agent E2E, provider-specific discovery/key-rotation validation, and a production out-of-band account-provisioning runbook. The service OIDC/MFA and local browser protocol fixtures are in ADR-0012; local identity bootstrap remains development-only.

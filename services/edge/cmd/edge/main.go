@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -48,7 +49,7 @@ func main() {
 	inventoryURL := strings.TrimRight(env("INVENTORY_URL", "http://localhost:8002"), "/")
 	paymentsURL := strings.TrimRight(env("PAYMENTS_URL", "http://localhost:8003"), "/")
 	securityEvents := anomaly.New(paymentsURL+"/internal/security/events", env("SECURITY_EVENT_KEY", "dev-security-event-key"))
-	buyerTokens := buyer.New(paymentsURL+"/internal/buyer-token", env("SECURITY_EVENT_KEY", "dev-security-event-key"), os.Getenv("DEV_BUYER_IDENTITY_ENABLED") == "1")
+	buyerTokens := buyer.New(paymentsURL+"/internal/buyer-token", env("PAYMENTS_ADMIN_KEY", "dev-admin-key"), os.Getenv("DEV_BUYER_IDENTITY_ENABLED") == "1")
 	defer securityEvents.Close()
 	redisURL := env("REDIS_URL", "redis://localhost:6379")
 	rateLimit, err := strconv.ParseInt(env("EDGE_RATE_LIMIT_PER_SECOND", "1"), 10, 64)
@@ -152,9 +153,24 @@ func main() {
 		if accountID == "" {
 			accountID = "anonymous"
 		}
-		paymentToken, buyerErr := buyerTokens.Issue(c.UserContext(), accountID)
-		if buyerErr != nil {
-			return writeError(c, fiber.StatusServiceUnavailable, "identity_unavailable", "buyer identity unavailable")
+		paymentToken := ""
+		if authorization := c.Get("Authorization"); strings.TrimSpace(authorization) != "" {
+			verifiedAccount, identityErr := buyerTokens.AuthorizeAdmission(c.UserContext(), authorization)
+			if identityErr != nil {
+				var rejected *buyer.IdentityRejected
+				if errors.As(identityErr, &rejected) {
+					return writeError(c, rejected.Status, "buyer_authentication_required", "valid buyer bearer token required")
+				}
+				return writeError(c, fiber.StatusServiceUnavailable, "identity_unavailable", "buyer identity unavailable")
+			}
+			// The canonical subject came from payments, not an admitted X-Account-Id.
+			accountID = verifiedAccount
+		} else {
+			var buyerErr error
+			paymentToken, buyerErr = buyerTokens.Issue(c.UserContext(), accountID)
+			if buyerErr != nil {
+				return writeError(c, fiber.StatusServiceUnavailable, "identity_unavailable", "buyer identity unavailable")
+			}
 		}
 		token, claims, err := admission.Issue(secret, eventID, accountID, time.Now(), ttl)
 		if err != nil {
@@ -255,6 +271,9 @@ func main() {
 	// Admin endpoints are dev-only and not part of the public surface: never
 	// proxy them through the edge (load tests seed inventory on :8002 directly).
 	app.All("/inventory/admin/*", func(c *fiber.Ctx) error {
+		return writeError(c, fiber.StatusNotFound, "not_found", "unknown route")
+	})
+	app.All("/inventory/internal/*", func(c *fiber.Ctx) error {
 		return writeError(c, fiber.StatusNotFound, "not_found", "unknown route")
 	})
 

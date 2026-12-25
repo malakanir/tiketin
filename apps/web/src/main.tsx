@@ -1,6 +1,7 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { IdentityProvider } from './auth/Identity'
 import { App } from './App'
 import './styles.css'
 
@@ -20,7 +21,9 @@ if (!root) throw new Error('#root missing from index.html')
 ReactDOM.createRoot(root).render(
   <React.StrictMode>
     <QueryClientProvider client={queryClient}>
-      <App />
+      <IdentityProvider>
+        <App />
+      </IdentityProvider>
     </QueryClientProvider>
   </React.StrictMode>,
 )

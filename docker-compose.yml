@@ -80,6 +80,7 @@ services:
       NATS_URL: nats://nats:4222
       ADMISSION_TOKEN_SECRET: ${ADMISSION_TOKEN_SECRET:-dev-only-change-me}
       HOLD_TTL_SECONDS: ${HOLD_TTL_SECONDS:-600}
+      INVENTORY_CHARGE_KEY: ${INVENTORY_CHARGE_KEY:-dev-inventory-charge-key}
       INVENTORY_URL: http://inventory:8002
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
     ports:
@@ -99,9 +100,17 @@ services:
       INVENTORY_URL: http://inventory:8002
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
       PAYMENTS_JWT_SECRET: ${PAYMENTS_JWT_SECRET:-dev-jwt-secret-change-me}
+      INVENTORY_CHARGE_KEY: ${INVENTORY_CHARGE_KEY:-dev-inventory-charge-key}
       PAYMENTS_ADMIN_KEY: ${PAYMENTS_ADMIN_KEY:-dev-admin-key}
       SECURITY_EVENT_KEY: ${SECURITY_EVENT_KEY:-dev-security-event-key}
-      DEV_BUYER_IDENTITY_ENABLED: "1"
+      DEV_BUYER_IDENTITY_ENABLED: ${DEV_BUYER_IDENTITY_ENABLED:-1}
+      PAYMENTS_IDENTITY_MODE: ${PAYMENTS_IDENTITY_MODE:-development}
+      Oidc__Issuer: ${OIDC_ISSUER:-}
+      Oidc__Audience: ${OIDC_AUDIENCE:-}
+      Oidc__Authority: ${OIDC_AUTHORITY:-}
+      Oidc__MetadataAddress: ${OIDC_METADATA_ADDRESS:-}
+      Oidc__MfaMethods: ${OIDC_MFA_METHODS:-mfa,otp,totp,webauthn}
+      Oidc__MfaAcrValues: ${OIDC_MFA_ACR_VALUES:-}
       SECURITY_BURST_MIN_RESOURCES: ${SECURITY_BURST_MIN_RESOURCES:-10}
       SECURITY_IMPOSSIBLE_TRAVEL_SECONDS: ${SECURITY_IMPOSSIBLE_TRAVEL_SECONDS:-7200}
     ports:
@@ -120,9 +129,18 @@ services:
       REDIS_URL: redis://redis:6379
       ADMISSION_TOKEN_SECRET: ${ADMISSION_TOKEN_SECRET:-dev-only-change-me}
       ADMISSION_TOKEN_TTL_SECONDS: ${ADMISSION_TOKEN_TTL_SECONDS:-300}
+      INVENTORY_CHARGE_KEY: ${INVENTORY_CHARGE_KEY:-dev-inventory-charge-key}
       EDGE_RATE_LIMIT_PER_SECOND: ${EDGE_RATE_LIMIT_PER_SECOND:-1}
       SECURITY_EVENT_KEY: ${SECURITY_EVENT_KEY:-dev-security-event-key}
-      DEV_BUYER_IDENTITY_ENABLED: "1"
+      DEV_BUYER_IDENTITY_ENABLED: ${DEV_BUYER_IDENTITY_ENABLED:-1}
+      PAYMENTS_ADMIN_KEY: ${PAYMENTS_ADMIN_KEY:-dev-admin-key}
+      PAYMENTS_IDENTITY_MODE: ${PAYMENTS_IDENTITY_MODE:-development}
+      Oidc__Issuer: ${OIDC_ISSUER:-}
+      Oidc__Audience: ${OIDC_AUDIENCE:-}
+      Oidc__Authority: ${OIDC_AUTHORITY:-}
+      Oidc__MetadataAddress: ${OIDC_METADATA_ADDRESS:-}
+      Oidc__MfaMethods: ${OIDC_MFA_METHODS:-mfa,otp,totp,webauthn}
+      Oidc__MfaAcrValues: ${OIDC_MFA_ACR_VALUES:-}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
     ports:
       - "8000:8000"
@@ -143,6 +161,12 @@ services:
       - "5173:80"
     depends_on:
       - edge
+    environment:
+      VITE_IDENTITY_MODE: ${VITE_IDENTITY_MODE:-development}
+      VITE_OIDC_AUTHORITY: ${VITE_OIDC_AUTHORITY:-}
+      VITE_OIDC_CLIENT_ID: ${VITE_OIDC_CLIENT_ID:-}
+      VITE_OIDC_SCOPES: ${VITE_OIDC_SCOPES:-openid}
+      OIDC_TEST_FIXTURE: ${OIDC_TEST_FIXTURE:-0}
 
 volumes:
   pgdata:

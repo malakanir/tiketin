@@ -8,6 +8,33 @@ info:
 servers:
   - url: http://localhost:8002
 paths:
+  /internal/holds/{holdId}/payment-context:
+    get:
+      summary: Authenticate the owner and price of a hold for payments
+      description: Internal payments-to-inventory endpoint. It is unavailable through the public edge. HELD and SOLD are readable so payment idempotency and double-charge protection remain authoritative in payments.
+      security: [{ inventoryChargeKey: [] }]
+      parameters:
+        - name: holdId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Owned account and authoritative hold price
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accountId, quantity, priceMinor]
+                properties:
+                  accountId: { type: string }
+                  quantity: { type: integer }
+                  priceMinor: { type: integer, format: int64 }
+        '401': { description: Invalid service credential }
+        '404': { description: Unknown hold }
+        '410': { description: Expired hold }
+        '409': { description: Hold is neither HELD nor SOLD }
+
   /events/{eventId}/availability:
     get:
       summary: Remaining capacity per section
@@ -103,6 +130,11 @@ paths:
         '409': { description: Already sold }
 
 components:
+  securitySchemes:
+    inventoryChargeKey:
+      type: apiKey
+      in: header
+      name: X-Inventory-Charge-Key
   parameters:
     EventId:
       name: eventId

@@ -1,0 +1,26 @@
+# Only for verify-oidc.mjs. Kunci acak bersifat ephemeral dan hanya disimpan di runner.
+# Production must not enable TestFixture: discovery uses HTTPS and rotating JWKS.
+services:
+  payments:
+    environment:
+      PAYMENTS_IDENTITY_MODE: oidc
+      Oidc__Audience: ticketing-payments
+      Oidc__Issuer: https://identity.invalid.example/
+      Oidc__Authority: https://identity.invalid.example/
+      Oidc__TestFixture: "1"
+      Oidc__SigningKeysJson: ${OIDC_JWKS_JSON}
+      Oidc__MfaMethods: mfa,otp,totp,webauthn
+      INVENTORY_CHARGE_KEY: ${OIDC_INVENTORY_CHARGE_KEY:-local-oidc-fixture-charge-key-at-least-32}
+
+  inventory:
+    environment:
+      INVENTORY_CHARGE_KEY: ${OIDC_INVENTORY_CHARGE_KEY:-local-oidc-fixture-charge-key-at-least-32}
+
+  edge:
+    environment:
+      INVENTORY_CHARGE_KEY: ${OIDC_INVENTORY_CHARGE_KEY:-local-oidc-fixture-charge-key-at-least-32}
+
+  web:
+    environment:
+      VITE_OIDC_CLIENT_ID: ticketing-web
+      VITE_OIDC_SCOPES: openid

@@ -42,7 +42,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   return (await res.json()) as T
 }
 
-/** Stable per-browser pseudo-identity. Real auth is out of scope (ADR-0008). */
+/** Development identity only; OIDC authority comes from the verified subject. */
 export function accountId(): string {
   const key = 'te.accountId'
   let id = localStorage.getItem(key)
