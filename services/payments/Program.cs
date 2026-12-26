@@ -6,6 +6,7 @@ using Npgsql;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using OpenTelemetry.Exporter;
+using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 using Payments;
@@ -56,6 +57,8 @@ builder.Services.AddOpenTelemetry()
     {
         tracing.AddAspNetCoreInstrumentation();
         tracing.AddHttpClientInstrumentation();
+        tracing.AddSource(InventorySaga.ActivitySourceName);
+        tracing.AddSource(PaymentOutboxRelay.ActivitySourceName);
         if (!string.IsNullOrWhiteSpace(otelEndpoint))
         {
             tracing.AddOtlpExporter(o =>
@@ -65,12 +68,35 @@ builder.Services.AddOpenTelemetry()
             });
         }
     });
+builder.Services.AddSingleton<PaymentDomainMetrics>();
+builder.Services.AddOpenTelemetry().WithMetrics(metrics =>
+{
+    metrics.AddMeter(PaymentDomainMetrics.MeterName);
+    if (!string.IsNullOrWhiteSpace(otelEndpoint))
+        metrics.AddOtlpExporter(o =>
+        {
+            o.Endpoint = new Uri(otelEndpoint.TrimEnd('/') + "/v1/metrics");
+            o.Protocol = OtlpExportProtocol.HttpProtobuf;
+        });
+});
 builder.Services.AddHttpClient("inventory", c =>
 {
     c.BaseAddress = new Uri(inventoryUrl);
     c.Timeout = TimeSpan.FromSeconds(3);
 });
 
+// Best-effort delivery is synchronous, while the committed database operation
+// guarantees recovery if this process terminates before an inventory response.
+builder.Services.AddSingleton(services => new InventorySaga(
+    connString,
+    services.GetRequiredService<IHttpClientFactory>(),
+    services.GetRequiredService<ILogger<InventorySaga>>(),
+    inventoryChargeKey));
+builder.Services.AddHostedService<InventorySaga>(services => services.GetRequiredService<InventorySaga>());
+builder.Services.AddHostedService(services => new PaymentOutboxRelay(
+    connString,
+    Environment.GetEnvironmentVariable("NATS_URL") ?? "nats://localhost:4222",
+    services.GetRequiredService<ILogger<PaymentOutboxRelay>>()));
 var app = builder.Build();
 
 async Task<NpgsqlConnection> Open()
@@ -187,7 +213,7 @@ async Task EnsureSchema()
         try
         {
             await using var conn = await Open();
-            await using var cmd = new NpgsqlCommand(@"
+            await using var cmd = new NpgsqlCommand(InventorySaga.SqlSchema + @"
 CREATE TABLE IF NOT EXISTS charges (
     charge_id uuid PRIMARY KEY,
     hold_id text NOT NULL,
@@ -231,6 +257,7 @@ CREATE TABLE IF NOT EXISTS outbox_event (
     occurred_at timestamptz NOT NULL DEFAULT now(),
     trace_id text,
     producer text NOT NULL DEFAULT 'payments',
+    parent_span_id char(16),
     data jsonb NOT NULL,
     published boolean NOT NULL DEFAULT false
 );
@@ -243,6 +270,7 @@ CREATE TABLE IF NOT EXISTS security_events (
     occurred_at timestamptz NOT NULL
 );
 CREATE INDEX IF NOT EXISTS security_events_account_time_idx ON security_events (account_id, kind, occurred_at);
+ALTER TABLE outbox_event ADD COLUMN IF NOT EXISTS parent_span_id char(16);
 CREATE TABLE IF NOT EXISTS security_rule_baselines (
     account_id text NOT NULL,
     rule text NOT NULL,
@@ -750,28 +778,23 @@ app.MapPost("/charges", async (HttpContext ctx) =>
         await audit.ExecuteNonQueryAsync();
     }
     await using (var outbox = new NpgsqlCommand(
-        "INSERT INTO outbox_event (id, type, trace_id, data) VALUES (@id, @type, @t, @d::jsonb)", conn, tx))
+        "INSERT INTO outbox_event (id, type, trace_id, data, parent_span_id) VALUES (@id, @type, @t, @d::jsonb, @span)", conn, tx))
     {
         outbox.Parameters.AddWithValue("id", Uuid7());
         outbox.Parameters.AddWithValue("type", statusCode == 201 ? "payments.charge.succeeded" : "payments.charge.failed");
         outbox.Parameters.AddWithValue("t", traceId);
         outbox.Parameters.AddWithValue("d", JsonSerializer.Serialize(new { charge_id = chargeId.ToString(), hold_id = holdId, amount_minor = amount, currency }));
+        outbox.Parameters.AddWithValue("span", Activity.Current?.SpanId.ToString() ?? "0000000000000000");
         await outbox.ExecuteNonQueryAsync();
     }
+    // The operation and the charge/outbox/audit commit atomically. Even if the
+    // process is killed now, the relay recovers the exact idempotent call.
+    await InventorySaga.Enqueue(conn, tx, chargeId, holdId, statusCode == 201, traceId, Activity.Current);
     await tx.CommitAsync();
 
-    // The charge is committed; now drive the hold saga in inventory (ADR-0004).
-    // Success confirms the hold to SOLD so a buyer who never calls confirm is
-    // not charged for a seat that later expires. A decline releases the hold
-    // immediately instead of waiting for the TTL sweeper. Both calls run in
-    // this request's trace; transient failures are retried and, if inventory
-    // stays unreachable, the hold TTL is still the safety net.
-    var inventoryFactory = ctx.RequestServices.GetRequiredService<IHttpClientFactory>();
-    var sagaLogger = ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("payments.saga");
-    if (statusCode == 201)
-        await SyncInventory(inventoryFactory, "POST", $"/holds/{holdId}/confirm", $"charge-confirm-{chargeId}", sagaLogger);
-    else
-        await SyncInventory(inventoryFactory, "POST", $"/holds/{holdId}/release", $"charge-release-{chargeId}", sagaLogger);
+    var inventorySaga = ctx.RequestServices.GetRequiredService<InventorySaga>();
+    inventorySaga.Wake();
+    await inventorySaga.AttemptNow(chargeId, ctx.RequestAborted);
     return Results.Content(responseJson, "application/json", Encoding.UTF8, statusCode);
 });
 
@@ -813,31 +836,6 @@ async Task<IResult?> AuthorizeOidcHold(HttpContext ctx, string holdId, string ac
         var logger = ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("payments.inventory-authorization");
         logger.LogWarning(ex, "inventory payment authorization failed for trace {TraceId}", TraceId(ctx));
         return Results.Json(new { code = "inventory_unavailable", message = "could not authorize hold", traceId = TraceId(ctx) }, statusCode: 503);
-    }
-}
-
-// Calls inventory's confirm/release endpoint with a deterministic
-// idempotency key. Any non-5xx answer (200/204/404/409) is final; 5xx and
-// transport errors are retried with a short backoff.
-async Task SyncInventory(IHttpClientFactory factory, string method, string path, string idemKey, ILogger logger)
-{
-    var client = factory.CreateClient("inventory");
-    for (var attempt = 1; attempt <= 3; attempt++)
-    {
-        try
-        {
-            using var req = new HttpRequestMessage(new HttpMethod(method), path);
-            req.Headers.TryAddWithoutValidation("Idempotency-Key", idemKey);
-            using var res = await client.SendAsync(req);
-            if ((int)res.StatusCode < 500) return;
-        }
-        catch (Exception ex)
-        {
-            if (attempt == 3)
-                logger.LogWarning(ex, "inventory saga call {Method} {Path} failed after {Attempts} attempts", method, path, attempt);
-            continue;
-        }
-        if (attempt < 3) await Task.Delay(150 * attempt);
     }
 }
 

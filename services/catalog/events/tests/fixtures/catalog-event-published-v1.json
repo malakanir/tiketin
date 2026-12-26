@@ -1,0 +1,34 @@
+{
+  "id": "01968140-9ab9-7000-8000-000000000001",
+  "type": "catalog.event.published",
+  "version": 1,
+  "occurred_at": "2026-05-01T10:00:00Z",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "producer": "catalog",
+  "data": {
+    "event_id": "01968140-9ab9-7000-8000-000000000002",
+    "title": "Standalone isolated fixture",
+    "on_sale_at": "2026-05-01T10:00:00+07:00",
+    "sale_end_at": "2026-06-01T10:00:00+07:00",
+    "start_at": "2026-06-01T20:00:00+07:00",
+    "end_at": "2026-06-01T22:00:00+07:00",
+    "timezone": "Asia/Jakarta",
+    "promoter_id": "promo_fixture",
+    "venue": "Isolated fixture venue",
+    "terms_url": "https://example.invalid/terms",
+    "sections": [
+      {
+        "section_id": "01968140-9ab9-7000-8000-000000000003",
+        "name": "Fixture GA",
+        "tier": "ga",
+        "capacity": 500,
+        "price_minor": 25000000,
+        "currency": "IDR",
+        "quantity_min": 1,
+        "quantity_max": 4,
+        "age_min": 0,
+        "grid": null
+      }
+    ]
+  }
+}

@@ -50,3 +50,27 @@ Every message on the bus uses the same envelope. The envelope is transport-agnos
 ## Subject naming
 
 `<context>.<aggregate>.<event>` — e.g. `inventory.hold.created`. Streams are per context; consumers bind by subject filter.
+
+## Catalog relay and idempotent diagnostic consumer
+
+`services/catalog/events/outbox_relay.py` keeps the envelope above unchanged,
+publishes to the `CATALOG_EVENTS` JetStream stream (`catalog.>`), and sets the
+outbox UUID as `Nats-Msg-Id`. `fixtures/catalog-event-published-v1.json` is a
+non-production contract fixture; producer, event ID, and trace ID are distinct.
+
+`catalog_consumer.py` is the test/replay harness, not a production business
+consumer. It uses a named durable pull subscription, explicit ACK, and a
+persistent SQLite event-ID ledger. The event claim and its audit effect commit
+atomically before ACK; duplicates still ACK but have no second effect. A failed
+ACK therefore permits redelivery without duplicating the effect. Start it with
+a database on persistent storage, for example:
+
+```powershell
+python contracts/events/catalog_consumer.py --database "$env:TEMP\catalog-contract-ledger.sqlite3"
+```
+
+`--once` leaves after one fetched message. `--replay` deletes **only** the named
+diagnostic durable and recreates it from the stream's beginning; the stream is
+not purged. Reuse the same durable name to continue from committed ACK progress.
+Domain consumers must likewise claim `id` in the same database transaction as
+their business effect, rather than relying on the relay's duplicate window.

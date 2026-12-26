@@ -1,0 +1,27 @@
+{
+  "id": "019b64a0-7e23-7c8b-8b84-00e4f943d3f1",
+  "type": "catalog.event.published",
+  "version": 1,
+  "occurred_at": "2026-12-27T00:00:00+00:00",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "producer": "catalog",
+  "data": {
+    "event_id": "019b64a0-7e22-712a-a41d-cb5f452f9560",
+    "title": "Contract fixture",
+    "venue_id": "019b64a0-7e20-7d04-8d0a-6fb94ac6ea61",
+    "artist_id": null,
+    "starts_at": "2027-01-27T12:00:00+00:00",
+    "on_sale_at": "2026-12-27T00:00:00+00:00",
+    "state": "ON_SALE",
+    "sections": [
+      {
+        "section_id": "019b64a0-7e21-73c5-89a8-c9c3bfeff641",
+        "name": "General admission",
+        "mode": "GA",
+        "capacity": 100,
+        "price_minor": 350000,
+        "currency": "IDR"
+      }
+    ]
+  }
+}

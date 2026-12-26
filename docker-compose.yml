@@ -1,9 +1,21 @@
 name: ticketing-engine
 
-# Default `docker compose up -d` starts infrastructure only.
-# `docker compose --profile apps up -d` also starts the four services.
-
+# Infrastructure is the default; applications opt in with --profile apps.
+# Development secrets are local defaults only, not production credentials.
 services:
+  otel-collector:
+    profiles: ["apps"]
+    image: otel/opentelemetry-collector-contrib:0.140.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./infra/otel/collector-config.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "14318:4318"
+      - "8889:8889"
+    depends_on:
+      jaeger:
+        condition: service_started
+
   postgres:
     image: postgres:16-alpine
     environment:
@@ -40,26 +52,30 @@ services:
     ports:
       - "4222:4222"
       - "8222:8222"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
 
   jaeger:
     image: jaegertracing/all-in-one:1.57
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
     ports:
-      - "16686:16686"   # UI
-      - "4317:4317"     # OTLP gRPC
-      - "4318:4318"     # OTLP HTTP
+      - "16686:16686"
+      - "4317:4317"
+      - "4318:4318"
 
-  # ---------------------------------------------------------------- apps ---
-  # Implement each service before enabling. See services/*/README.md.
-
+  # All OTLP telemetry transits the collector. It exports traces to Jaeger and
+  # exposes non-high-cardinality metrics through the Prometheus endpoint.
   catalog:
     profiles: ["apps"]
     build: ./services/catalog
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-sro}:${POSTGRES_PASSWORD:-sro}@postgres:5432/catalog
       NATS_URL: nats://nats:4222
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       SEED_DEMO: ${SEED_DEMO:-0}
     ports:
       - "8001:8001"
@@ -67,6 +83,26 @@ services:
       postgres:
         condition: service_healthy
       nats:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+
+  catalog-relay:
+    profiles: ["apps"]
+    build: ./services/catalog
+    command: ["python", "manage.py", "relay_outbox", "--follow"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-sro}:${POSTGRES_PASSWORD:-sro}@postgres:5432/catalog
+      NATS_URL: nats://nats:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+    depends_on:
+      postgres:
+        condition: service_healthy
+      catalog:
+        condition: service_started
+      nats:
+        condition: service_healthy
+      otel-collector:
         condition: service_started
 
   inventory:
@@ -82,7 +118,7 @@ services:
       HOLD_TTL_SECONDS: ${HOLD_TTL_SECONDS:-600}
       INVENTORY_CHARGE_KEY: ${INVENTORY_CHARGE_KEY:-dev-inventory-charge-key}
       INVENTORY_URL: http://inventory:8002
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
     ports:
       - "8002:8002"
     depends_on:
@@ -90,6 +126,10 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      nats:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
 
   payments:
     profiles: ["apps"]
@@ -98,7 +138,7 @@ services:
       ConnectionStrings__Default: Host=postgres;Database=payments;Username=${POSTGRES_USER:-sro};Password=${POSTGRES_PASSWORD:-sro}
       NATS_URL: nats://nats:4222
       INVENTORY_URL: http://inventory:8002
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       PAYMENTS_JWT_SECRET: ${PAYMENTS_JWT_SECRET:-dev-jwt-secret-change-me}
       INVENTORY_CHARGE_KEY: ${INVENTORY_CHARGE_KEY:-dev-inventory-charge-key}
       PAYMENTS_ADMIN_KEY: ${PAYMENTS_ADMIN_KEY:-dev-admin-key}
@@ -118,6 +158,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      nats:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
 
   edge:
     profiles: ["apps"]
@@ -140,7 +184,7 @@ services:
       Oidc__MetadataAddress: ${OIDC_METADATA_ADDRESS:-}
       Oidc__MfaMethods: ${OIDC_MFA_METHODS:-mfa,otp,totp,webauthn}
       Oidc__MfaAcrValues: ${OIDC_MFA_ACR_VALUES:-}
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
     ports:
       - "8000:8000"
     depends_on:
@@ -151,6 +195,8 @@ services:
       inventory:
         condition: service_started
       payments:
+        condition: service_started
+      otel-collector:
         condition: service_started
 
   web:

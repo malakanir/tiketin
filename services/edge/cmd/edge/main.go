@@ -124,8 +124,10 @@ func main() {
 		c.SetUserContext(ctx)
 		c.Set("X-Trace-Id", traceID)
 
+		requestStarted := time.Now()
 		err := c.Next()
 		status := c.Response().StatusCode()
+		telemetry.RecordRequest(c.UserContext(), c.Method(), routeName(c), status, time.Since(requestStarted).Seconds())
 		span.SetAttributes(attribute.Int("http.response.status_code", status))
 		if err != nil {
 			span.RecordError(err)

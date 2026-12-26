@@ -62,7 +62,9 @@ export function App() {
   useEffect(() => {
     if (phase.kind === 'holding' && remaining === 0) {
       setPhase({ kind: 'browse' })
-      setNotice('Your hold expired. The seats went back to the pool.')
+      setNotice(
+        'HOLD_EXPIRED: Your hold expired. The seats went back to the pool.',
+      )
     }
   }, [remaining, phase.kind])
 
