@@ -169,7 +169,10 @@ async function main() {
     ];
     check('Legacy auth, buyer bootstrap and admin key are unavailable', devRoutes.slice(0, 3).every(r => r.status === 404) && devRoutes[3].status === 401, devRoutes.map(r => r.status).join(','));
 
-    check('Development buyer bootstrap is rejected at the edge', (await request('POST', `/admission?eventId=${event}`, { headers: { 'X-Account-Id': buyer } })).status === 503);
+    const unauthenticatedAdmission = await request('POST', `/admission?eventId=${event}`, { headers: { 'X-Account-Id': buyer } });
+    check('OIDC admission requires a bearer and never falls back to development identity',
+      unauthenticatedAdmission.status === 401 && unauthenticatedAdmission.json?.code === 'buyer_authentication_required',
+      `status ${unauthenticatedAdmission.status}, body ${unauthenticatedAdmission.text}`);
 
     const otherHold = await newHold(otherBuyer);
     const crossBuyer = await request('POST', '/payments/charges', {
@@ -204,12 +207,16 @@ async function main() {
     check('Sold hold cannot be charged again with a different idempotency key', second.status === 409 && second.json?.code === 'hold_already_charged', `status ${second.status}, body ${second.text}`);
 
     const concurrentHold = await newHold(buyer);
-    const responses = await Promise.all([0, 1, 2].map(async (i) => request('POST', '/payments/charges', {
+    const canonicalVariants = [concurrentHold, concurrentHold.toUpperCase(), concurrentHold];
+    const responses = await Promise.all(canonicalVariants.map(async (holdId, i) => request('POST', '/payments/charges', {
       headers: { ...bearer(token({ sub: buyer, role: 'buyer' })), 'Idempotency-Key': `concurrent-${run}-${i}` },
-      body: { holdId: concurrentHold, accountId: buyer, amountMinor: 350000, currency: 'IDR' },
+      body: { holdId, accountId: buyer, amountMinor: 350000, currency: 'IDR' },
     })));
     const count = spawnSync('docker', ['compose', 'exec', '-T', 'postgres', 'psql', '-U', 'sro', '-d', 'payments', '-Atc', `SELECT count(*) FROM charges WHERE hold_id = '${concurrentHold}'`], { encoding: 'utf8' });
-    check('Concurrent new keys produce exactly one charge', count.status === 0 && count.stdout.trim() === '1' && responses.filter(r => r.status === 201).length === 1 && responses.filter(r => r.status === 409).length === 2,
+    const losers = responses.filter(r => r.status === 409);
+    check('Concurrent UUID case variants and new keys produce exactly one charge',
+      count.status === 0 && count.stdout.trim() === '1' && responses.filter(r => r.status === 201).length === 1
+      && losers.length === 2 && losers.every(r => r.json?.code === 'hold_already_charged'),
       `statuses ${responses.map(r => r.status).join(',')}, count ${count.stdout.trim()}, ${count.stderr.trim()}`);
 
     const logs = spawnSync('docker', ['compose', 'logs', '--tail', '1000', 'payments', 'edge'], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });

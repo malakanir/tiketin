@@ -49,7 +49,15 @@ func main() {
 	inventoryURL := strings.TrimRight(env("INVENTORY_URL", "http://localhost:8002"), "/")
 	paymentsURL := strings.TrimRight(env("PAYMENTS_URL", "http://localhost:8003"), "/")
 	securityEvents := anomaly.New(paymentsURL+"/internal/security/events", env("SECURITY_EVENT_KEY", "dev-security-event-key"))
-	buyerTokens := buyer.New(paymentsURL+"/internal/buyer-token", env("PAYMENTS_ADMIN_KEY", "dev-admin-key"), os.Getenv("DEV_BUYER_IDENTITY_ENABLED") == "1")
+	oidcEnabled := strings.EqualFold(
+		strings.TrimSpace(env("PAYMENTS_IDENTITY_MODE", "development")),
+		"oidc",
+	)
+	buyerTokens := buyer.New(
+		paymentsURL+"/internal/buyer-token",
+		env("PAYMENTS_ADMIN_KEY", "dev-admin-key"),
+		!oidcEnabled && os.Getenv("DEV_BUYER_IDENTITY_ENABLED") == "1",
+	)
 	defer securityEvents.Close()
 	redisURL := env("REDIS_URL", "redis://localhost:6379")
 	rateLimit, err := strconv.ParseInt(env("EDGE_RATE_LIMIT_PER_SECOND", "1"), 10, 64)
@@ -166,6 +174,11 @@ func main() {
 			// The canonical subject came from payments, not an admitted X-Account-Id.
 			accountID = verifiedAccount
 		} else {
+			// OIDC never falls back to the development identity bootstrap,
+			// including when its old development flag is left enabled.
+			if oidcEnabled {
+				return writeError(c, fiber.StatusUnauthorized, "buyer_authentication_required", "valid buyer bearer token required")
+			}
 			var buyerErr error
 			paymentToken, buyerErr = buyerTokens.Issue(c.UserContext(), accountID)
 			if buyerErr != nil {

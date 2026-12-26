@@ -9,6 +9,7 @@ export interface Section {
   id: string
   name: string
   mode: SectionMode
+  priceMinor: number
   capacity: number
   sold: number
   held: number

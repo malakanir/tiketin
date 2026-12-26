@@ -3,6 +3,7 @@
 services:
   payments:
     environment:
+      DEV_BUYER_IDENTITY_ENABLED: "0"
       PAYMENTS_IDENTITY_MODE: oidc
       Oidc__Audience: ticketing-payments
       Oidc__Issuer: https://identity.invalid.example/
@@ -18,7 +19,8 @@ services:
 
   edge:
     environment:
-      INVENTORY_CHARGE_KEY: ${OIDC_INVENTORY_CHARGE_KEY:-local-oidc-fixture-charge-key-at-least-32}
+      PAYMENTS_IDENTITY_MODE: oidc
+      DEV_BUYER_IDENTITY_ENABLED: "0"
 
   web:
     environment:

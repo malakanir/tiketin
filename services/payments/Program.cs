@@ -657,6 +657,14 @@ app.MapPost("/charges", async (HttpContext ctx) =>
     var currency = root.TryGetProperty("currency", out var c) ? c.GetString() ?? "" : "";
     if (holdId == "" || amount <= 0 || currency is not ("IDR" or "USD" or "EUR"))
         return Results.Json(new { code = "bad_request", message = "holdId, amountMinor, currency required", traceId }, statusCode: 400);
+    if (oidc.Enabled)
+    {
+        // Inventory accepts UUID case variants; lock, hash, persist, and proxy one
+        // canonical spelling so they cannot become different purchases in payments.
+        if (!Guid.TryParse(holdId, out var parsedHoldId))
+            return Results.Json(new { code = "not_found", message = "unknown hold", traceId }, statusCode: 404);
+        holdId = parsedHoldId.ToString();
+    }
     // Inventory ownership/price is checked after idempotent replay lookup.
     var hash = Sha256(accountId + "\n" + holdId + "\n" + amount + "\n" + currency);
     Activity.Current?.SetTag("hold_id", holdId).SetTag("account_id", accountId);

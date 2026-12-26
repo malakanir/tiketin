@@ -5,6 +5,7 @@ import { ApiError } from '../api/client'
 interface Props {
   hold: Hold
   sectionName: string
+  priceMinor: number
   paymentToken: string
   requiresAuthentication: boolean
   onAuthenticate: () => Promise<void>
@@ -13,12 +14,11 @@ interface Props {
   onRelease: () => void
 }
 
-const PRICE_PER_TICKET_MINOR = 250_000
-
 export function Checkout({
   hold,
   paymentToken,
   sectionName,
+  priceMinor,
   requiresAuthentication,
   onAuthenticate,
   onAuthenticationRejected,
@@ -27,7 +27,9 @@ export function Checkout({
 }: Props) {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const total = PRICE_PER_TICKET_MINOR * hold.quantity
+  // Catalog-derived presentation amount; payments validates the authoritative
+  // inventory hold owner and price rather than trusting this browser value.
+  const total = priceMinor * hold.quantity
 
   async function pay() {
     if (requiresAuthentication || !paymentToken) {

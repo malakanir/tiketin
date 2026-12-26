@@ -285,6 +285,7 @@ export function App() {
                       : undefined
                   }
                   sectionName={selectedSection?.name ?? 'Section'}
+                  priceMinor={selectedSection!.priceMinor}
                   onPaid={() => setPhase({ kind: 'paid', hold: phase.hold })}
                   onRelease={cancelHold}
                 />
