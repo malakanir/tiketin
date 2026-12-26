@@ -1,27 +1,31 @@
-// Package telemetry wires OpenTelemetry tracing for the edge (ADR-0009).
+// Package telemetry wires low-cardinality OpenTelemetry traces and RED metrics.
 package telemetry
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
-// Setup installs the global W3C propagator and a TracerProvider. When
-// endpoint is non-empty (e.g. http://jaeger:4318) spans are exported over
-// OTLP/HTTP; with an empty endpoint spans are still created (so trace ids and
-// traceparent propagation keep working) but nothing is exported, which lets
-// `go run` work without Jaeger.
+var requests metric.Int64Counter
+var requestErrors metric.Int64Counter
+var requestDuration metric.Float64Histogram
+
+// Setup installs W3C propagation and exports traces and RED metrics over
+// OTLP/HTTP. Empty endpoints retain trace context for local, collector-free use.
 func Setup(ctx context.Context, service, endpoint string) (shutdown func(context.Context) error, err error) {
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
-		propagation.TraceContext{},
-		propagation.Baggage{},
+		propagation.TraceContext{}, propagation.Baggage{},
 	))
 	res, err := resource.Merge(
 		resource.Default(),
@@ -30,20 +34,65 @@ func Setup(ctx context.Context, service, endpoint string) (shutdown func(context
 	if err != nil {
 		return nil, err
 	}
-	opts := []sdktrace.TracerProviderOption{
+	traceOptions := []sdktrace.TracerProviderOption{
 		sdktrace.WithResource(res),
 		sdktrace.WithSampler(sdktrace.AlwaysSample()),
 	}
+	metricOptions := []sdkmetric.Option{sdkmetric.WithResource(res)}
 	if endpoint != "" {
-		exporter, err := otlptracehttp.New(ctx,
-			otlptracehttp.WithEndpointURL(strings.TrimRight(endpoint, "/")+"/v1/traces"),
-		)
+		traceExporter, err := otlptracehttp.New(ctx,
+			otlptracehttp.WithEndpointURL(strings.TrimRight(endpoint, "/")+"/v1/traces"))
 		if err != nil {
 			return nil, err
 		}
-		opts = append(opts, sdktrace.WithBatcher(exporter))
+		metricExporter, err := otlpmetrichttp.New(ctx,
+			otlpmetrichttp.WithEndpointURL(strings.TrimRight(endpoint, "/")+"/v1/metrics"))
+		if err != nil {
+			return nil, err
+		}
+		traceOptions = append(traceOptions, sdktrace.WithBatcher(traceExporter))
+		metricOptions = append(metricOptions, sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExporter)))
 	}
-	provider := sdktrace.NewTracerProvider(opts...)
-	otel.SetTracerProvider(provider)
-	return provider.Shutdown, nil
+	traceProvider := sdktrace.NewTracerProvider(traceOptions...)
+	metricProvider := sdkmetric.NewMeterProvider(metricOptions...)
+	otel.SetTracerProvider(traceProvider)
+	otel.SetMeterProvider(metricProvider)
+
+	meter := metricProvider.Meter("github.com/ticketing-engine/edge")
+	if requests, err = meter.Int64Counter(
+		"http.server.requests", metric.WithDescription("Completed HTTP requests")); err != nil {
+		return nil, err
+	}
+	if requestErrors, err = meter.Int64Counter(
+		"http.server.errors", metric.WithDescription("Completed HTTP responses with 5xx status")); err != nil {
+		return nil, err
+	}
+	if requestDuration, err = meter.Float64Histogram(
+		"http.server.duration", metric.WithUnit("s"), metric.WithDescription("HTTP request duration")); err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) error {
+		return errors.Join(traceProvider.Shutdown(ctx), metricProvider.Shutdown(ctx))
+	}, nil
+}
+
+// RecordRequest accepts a route template, never a raw path with event or hold IDs.
+func RecordRequest(ctx context.Context, method, route string, status int, seconds float64) {
+	labels := metric.WithAttributes(
+		attribute.String("http.request.method", method),
+		attribute.String("http.route", route),
+	)
+	if requests != nil {
+		requests.Add(ctx, 1, labels)
+	}
+	if requestDuration != nil {
+		requestDuration.Record(ctx, seconds, labels)
+	}
+	if status >= 500 && requestErrors != nil {
+		requestErrors.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("http.request.method", method),
+			attribute.String("http.route", route),
+			attribute.Int("http.response.status_code", status),
+		))
+	}
 }

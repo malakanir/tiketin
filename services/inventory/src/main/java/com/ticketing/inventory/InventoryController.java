@@ -30,6 +30,7 @@ public class InventoryController {
     private final JdbcTemplate jdbc;
     private final StringRedisTemplate redis;
     private final TransactionTemplate tx;
+    private final InventoryDomainMetrics domainMetrics;
     private final ObjectMapper json;
     private final String admissionSecret;
     private final String chargeKey;
@@ -39,6 +40,7 @@ public class InventoryController {
             JdbcTemplate jdbc,
             StringRedisTemplate redis,
             TransactionTemplate tx,
+            InventoryDomainMetrics domainMetrics,
             ObjectMapper json,
             @Value("${app.admission-secret}") String admissionSecret,
             @Value("${app.charge-key}") String chargeKey,
@@ -46,6 +48,7 @@ public class InventoryController {
         this.jdbc = jdbc;
         this.redis = redis;
         this.tx = tx;
+        this.domainMetrics = domainMetrics;
         this.json = json;
         this.admissionSecret = admissionSecret;
         this.chargeKey = chargeKey;
@@ -89,6 +92,7 @@ public class InventoryController {
                         eventId, sectionId, capacity, price);
                 redis.opsForValue().set(capKey(eventId, sectionId), String.valueOf(capacity));
             }
+            auditCapacityMetricsInCurrentTransaction();
         });
         return ResponseEntity.ok(Map.of("eventId", eventId, "seeded", true));
     }
@@ -188,6 +192,8 @@ public class InventoryController {
                 outbox("inventory.hold.created", traceId, Map.of(
                         "hold_id", holdId.toString(), "event_id", eventId, "section_id", req.sectionId(),
                         "quantity", req.quantity(), "expires_at", expiresAt.toString()));
+                domainMetrics.recordHoldCreated();
+                auditCapacityMetricsInCurrentTransaction();
                 Map<String, Object> hold = new LinkedHashMap<>();
                 hold.put("holdId", holdId.toString());
                 hold.put("state", "HELD");
@@ -298,6 +304,7 @@ public class InventoryController {
                     quantity, quantity, eventId, sectionId);
             outbox("inventory.seat.sold", traceId, Map.of("hold_id", holdId.toString(), "event_id", eventId,
                     "section_id", sectionId, "quantity", quantity, "account_id", hold.get("accountId")));
+            auditCapacityMetricsInCurrentTransaction();
             hold.put("state", "SOLD");
             return holdDetail(hold);
         });
@@ -338,6 +345,7 @@ public class InventoryController {
             jdbc.update("UPDATE section_capacity SET held = held - ? WHERE event_id = ? AND section_id = ?",
                     quantity, hold.get("eventId"), hold.get("sectionId"));
             outbox("inventory.hold.released", traceId, Map.of("hold_id", holdId.toString(), "reason", "buyer_request"));
+            auditCapacityMetricsInCurrentTransaction();
             return "released";
         });
         if ("missing".equals(outcome)) return error(404, "not_found", "unknown hold", traceId);
@@ -352,6 +360,7 @@ public class InventoryController {
             } catch (Exception ignored) {
             }
         }
+        reconcileCapacityMetrics();
         return ResponseEntity.noContent().build();
     }
 
@@ -370,6 +379,8 @@ public class InventoryController {
                             row.get("quantity"), row.get("eventId"), row.get("sectionId"));
                     outbox("inventory.hold.expired", null, Map.of("hold_id", row.get("holdId"), "reason", "ttl"));
                 }
+                domainMetrics.recordHoldsExpired(rows.size());
+                if (!rows.isEmpty()) auditCapacityMetricsInCurrentTransaction();
                 return rows;
             });
             if (expired != null) {
@@ -380,8 +391,26 @@ public class InventoryController {
                     } catch (Exception ignored) {
                     }
                 }
+                if (!expired.isEmpty()) reconcileCapacityMetrics();
             }
         } catch (Exception ignored) {
+        }
+    }
+
+    private void auditCapacityMetricsInCurrentTransaction() {
+        try {
+            domainMetrics.auditCapacity(jdbc, redis);
+        } catch (RuntimeException ignored) {
+            // Observability must not roll back or reject an inventory operation.
+        }
+    }
+
+    @Scheduled(fixedDelayString = "${app.metrics.capacity-audit-ms:10000}")
+    public void reconcileCapacityMetrics() {
+        try {
+            tx.executeWithoutResult(status -> domainMetrics.auditCapacity(jdbc, redis));
+        } catch (Exception ignored) {
+            // Capacity gauges retain their last successful snapshot until the next audit.
         }
     }
 
