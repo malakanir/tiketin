@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -31,6 +32,43 @@ func New(url, key string, enabled bool) *Issuer {
 	}}
 }
 
+func (i *Issuer) identityURL() string {
+	return strings.TrimSuffix(i.url, "/internal/buyer-token") + "/identity/admissions"
+}
+
+// IdentityRejected is a caller credential failure, not an unavailable service.
+type IdentityRejected struct{ Status int }
+
+func (e *IdentityRejected) Error() string { return "buyer authentication required" }
+
+// AuthorizeAdmission lets payments validate the external token and its current
+// database account. No caller-supplied X-Account-Id is sent or trusted.
+func (i *Issuer) AuthorizeAdmission(ctx context.Context, authorization string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, i.identityURL(), nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", authorization)
+	resp, err := i.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return "", &IdentityRejected{Status: resp.StatusCode}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("buyer admission identity: status %d", resp.StatusCode)
+	}
+	var result struct {
+		AccountID string `json:"accountId"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&result); err != nil || len(result.AccountID) < 1 || len(result.AccountID) > 200 {
+		return "", fmt.Errorf("buyer admission identity: invalid response")
+	}
+	return result.AccountID, nil
+}
+
 func (i *Issuer) Issue(ctx context.Context, accountID string) (string, error) {
 	if !i.enabled {
 		return "", nil
@@ -40,7 +78,7 @@ func (i *Issuer) Issue(ctx context.Context, accountID string) (string, error) {
 		return "", err
 	}
 	req.Header.Set("X-Account-Id", accountID)
-	req.Header.Set("X-Security-Event-Key", i.key)
+	req.Header.Set("X-Admin-Key", i.key)
 	resp, err := i.client.Do(req)
 	if err != nil {
 		return "", err

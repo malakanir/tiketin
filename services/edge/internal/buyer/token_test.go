@@ -2,15 +2,71 @@ package buyer
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 )
 
+func TestAuthorizeAdmissionUsesVerifiedPaymentsSubject(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/identity/admissions" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer external-secret" {
+			t.Errorf("authorization was not forwarded")
+		}
+		if r.Header.Get("X-Account-Id") != "" || r.Header.Get("X-Admin-Key") != "" {
+			t.Errorf("caller identity or development admin key was forwarded")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"accountId": "oidc-subject"})
+	}))
+	defer server.Close()
+	issuer := New(server.URL+"/internal/buyer-token", "dev-admin-key", true)
+	accountID, err := issuer.AuthorizeAdmission(context.Background(), "Bearer external-secret")
+	if err != nil || accountID != "oidc-subject" {
+		t.Fatalf("AuthorizeAdmission: account %q, error %v", accountID, err)
+	}
+}
+
+func TestAuthorizeAdmissionRejectsBuyerAndFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		rejected   bool
+	}{
+		{name: "invalid bearer", status: http.StatusUnauthorized, rejected: true},
+		{name: "staff not a buyer", status: http.StatusForbidden, rejected: true},
+		{name: "payments unavailable", status: http.StatusServiceUnavailable},
+		{name: "untrusted response", body: `{"accountId":""}`, status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			issuer := New(server.URL+"/internal/buyer-token", "key", true)
+			_, err := issuer.AuthorizeAdmission(context.Background(), "Bearer credential")
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			var rejected *IdentityRejected
+			if tc.rejected != errors.As(err, &rejected) {
+				t.Fatalf("IdentityRejected = %v for %v", rejected, err)
+			}
+			if tc.rejected && rejected.Status != tc.status {
+				t.Fatalf("status = %d", rejected.Status)
+			}
+		})
+	}
+}
+
 func TestIssuerRequestsInternalBuyerToken(t *testing.T) {
 	var gotPath, gotKey, gotAccount string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath, gotKey, gotAccount = r.URL.Path, r.Header.Get("X-Security-Event-Key"), r.Header.Get("X-Account-Id")
+		gotPath, gotKey, gotAccount = r.URL.Path, r.Header.Get("X-Admin-Key"), r.Header.Get("X-Account-Id")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"accessToken":"token-for-buyer","tokenType":"Bearer","expiresIn":900}`))
 	}))

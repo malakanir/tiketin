@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { accountId, apiFetch } from './client'
+import { apiFetch } from './client'
 import type { Event, Hold } from '../types/api'
 
 export function useEvents() {
@@ -14,14 +14,13 @@ export function useEvent(eventId: string | null) {
     queryKey: ['event', eventId],
     queryFn: () => apiFetch<Event>(`/catalog/events/${eventId}`),
     enabled: Boolean(eventId),
-    // Availability moves fast during an on-sale; poll as a fallback for
-    // browsers without the WebSocket connection.
     refetchInterval: 5_000,
   })
 }
 
 export interface AcquireInput {
   eventId: string
+  accountId: string
   sectionId: string
   quantity: number
   admissionToken: string
@@ -31,7 +30,6 @@ export interface AcquireInput {
 
 export function useAcquireHold() {
   const qc = useQueryClient()
-
   return useMutation({
     mutationFn: (input: AcquireInput) =>
       apiFetch<Hold>(`/inventory/events/${input.eventId}/holds`, {
@@ -41,7 +39,7 @@ export function useAcquireHold() {
           'X-Admission-Token': input.admissionToken,
         },
         body: JSON.stringify({
-          accountId: accountId(),
+          accountId: input.accountId,
           sectionId: input.sectionId,
           quantity: input.quantity,
         }),
@@ -52,21 +50,40 @@ export function useAcquireHold() {
   })
 }
 
+export interface AdmissionInput {
+  accountId: string
+  authorization?: string
+}
+
 export function useAdmission(eventId: string) {
   return useMutation({
-    mutationFn: () =>
-      apiFetch<{ token: string; paymentToken: string }>(`/admission?eventId=${eventId}`, {
-        method: 'POST',
-        headers: { 'X-Account-Id': accountId() },
-      }),
+    mutationFn: (input: AdmissionInput) =>
+      apiFetch<{ token: string; paymentToken: string }>(
+        `/admission?eventId=${eventId}`,
+        {
+          method: 'POST',
+          headers: {
+            'X-Account-Id': input.accountId,
+            ...(input.authorization
+              ? { Authorization: input.authorization }
+              : {}),
+          },
+        },
+      ),
   })
 }
 
 export function useReleaseHold() {
   const qc = useQueryClient()
-
   return useMutation({
-    mutationFn: ({ holdId, idempotencyKey }: { holdId: string; eventId: string; idempotencyKey: string }) =>
+    mutationFn: ({
+      holdId,
+      idempotencyKey,
+    }: {
+      holdId: string
+      eventId: string
+      idempotencyKey: string
+    }) =>
       apiFetch<void>(`/inventory/holds/${holdId}/release`, {
         method: 'POST',
         headers: { 'Idempotency-Key': idempotencyKey },

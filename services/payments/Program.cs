@@ -3,6 +3,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Npgsql;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using OpenTelemetry.Exporter;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
@@ -25,6 +27,25 @@ var refreshTtlSeconds = int.TryParse(Environment.GetEnvironmentVariable("PAYMENT
 var securityEventKey = Environment.GetEnvironmentVariable("SECURITY_EVENT_KEY") ?? "dev-security-event-key";
 var burstMinimum = int.TryParse(Environment.GetEnvironmentVariable("SECURITY_BURST_MIN_RESOURCES"), out var bm) && bm >= 2 ? bm : 10;
 var impossibleTravelSeconds = int.TryParse(Environment.GetEnvironmentVariable("SECURITY_IMPOSSIBLE_TRAVEL_SECONDS"), out var it) && it > 0 ? it : 7200;
+var oidc = OidcSettings.Load(builder.Configuration);
+var inventoryChargeKey = Environment.GetEnvironmentVariable("INVENTORY_CHARGE_KEY")
+    ?? (oidc.Enabled ? "" : "dev-inventory-charge-key");
+if (oidc.Enabled && (inventoryChargeKey.Length < 32
+    || (!oidc.TestFixture && inventoryChargeKey == "dev-inventory-charge-key")))
+    throw new InvalidOperationException("OIDC requires a secret INVENTORY_CHARGE_KEY of at least 32 characters");
+if (oidc.Enabled)
+{
+    builder.Services.AddAuthentication(OidcSettings.Scheme).AddJwtBearer(OidcSettings.Scheme, options =>
+    {
+        options.RequireHttpsMetadata = !oidc.TestFixture;
+        options.MetadataAddress = oidc.MetadataAddress;
+        options.MapInboundClaims = false;
+        options.TokenValidationParameters = OidcSettings.TokenValidation(oidc);
+        options.Configuration = oidc.FixtureConfiguration();
+        // Never log bearer tokens, IdP responses or signing-key material.
+        options.Events = new JwtBearerEvents { OnAuthenticationFailed = _ => Task.CompletedTask };
+    });
+}
 
 // Tracing (ADR-0009): inbound HTTP server spans, outbound HttpClient spans for
 // the inventory saga calls, exported over OTLP/HTTP when an endpoint is set.
@@ -106,26 +127,46 @@ async Task<TokenPair> IssueTokens(NpgsqlConnection conn, NpgsqlTransaction? tx, 
 }
 
 // Verifies the bearer token's signature/claims and then the account state in
-// Postgres, so disabling an account or bumping token_version revokes access
-// tokens immediately instead of waiting for the 15-minute expiry.
+// Postgres. Development token_version revokes access immediately; external
+// OIDC relies on a disabled account, its short token TTL, and IdP revocation.
 async Task<(AccountRow? Account, IResult? Failure)> Authenticate(HttpContext ctx, NpgsqlConnection conn, NpgsqlTransaction? tx = null)
 {
     var traceId = TraceId(ctx);
+    IResult Unauthorized(string message = "valid bearer token required") =>
+        Results.Json(new { code = "unauthorized", message, traceId }, statusCode: 401);
     var header = ctx.Request.Headers.Authorization.ToString();
     var token = header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? header[7..].Trim() : "";
-    if (token.Length == 0 || !Jwt.TryVerifyAccessToken(jwtSecret, token, DateTimeOffset.UtcNow, out var claims))
-        return (null, Results.Json(new { code = "unauthorized", message = "valid bearer token required", traceId }, statusCode: 401));
-    var account = await FindAccount(conn, tx, claims.Subject);
-    if (account is null || account.Disabled || account.TokenVersion != claims.TokenVersion)
-        return (null, Results.Json(new { code = "unauthorized", message = "token revoked or account disabled", traceId }, statusCode: 401));
+    if (token.Length == 0) return (null, Unauthorized());
+    AccountRow? account;
+    if (oidc.Enabled)
+    {
+        var result = await ctx.AuthenticateAsync(OidcSettings.Scheme);
+        if (!result.Succeeded || result.Principal is null) return (null, Unauthorized());
+        var subject = result.Principal.FindFirst("sub")?.Value ?? "";
+        if (string.IsNullOrEmpty(subject)) return (null, Unauthorized());
+        account = await FindAccount(conn, tx, subject);
+        if (account is null || account.Disabled) return (null, Unauthorized("token revoked or account disabled"));
+        var identityFailure = oidc.ValidateIdentity(account, result.Principal);
+        if (identityFailure == "mfa_required")
+            return (null, Results.Json(new { code = "mfa_required", message = "operator authentication requires MFA", traceId }, statusCode: 403));
+        if (identityFailure is not null) return (null, Unauthorized());
+    }
+    else
+    {
+        if (!Jwt.TryVerifyAccessToken(jwtSecret, token, DateTimeOffset.UtcNow, out var claims))
+            return (null, Unauthorized());
+        account = await FindAccount(conn, tx, claims.Subject);
+        if (account is null || account.Disabled || account.TokenVersion != claims.TokenVersion)
+            return (null, Unauthorized("token revoked or account disabled"));
+    }
     return (account, null);
 }
 
-// Admin surface: either the bootstrap X-Admin-Key or an admin bearer token.
+// Admin surface: a development-only bootstrap X-Admin-Key or an admin bearer token.
 async Task<IResult?> RequireAdmin(HttpContext ctx, NpgsqlConnection conn)
 {
     var key = ctx.Request.Headers["X-Admin-Key"].ToString();
-    if (key.Length > 0 && FixedTimeEquals(key, adminKey)) return null;
+    if (!oidc.Enabled && key.Length > 0 && FixedTimeEquals(key, adminKey)) return null;
     var (account, failure) = await Authenticate(ctx, conn);
     if (failure is not null) return failure;
     if (account!.Role != "admin")
@@ -299,9 +340,9 @@ app.MapGet("/health/ready", async () =>
 
 // ------------------------------------------------------------------ identity
 // ADR-0008 controls 1 and 2. Bootstrap a synthetic account (buyer, promoter or
-// admin); local development has no password/OIDC yet, so /auth/token exchanges
+// admin) is supported locally; OIDC mode uses the external provider instead.
 // a known account id for short-lived tokens. Disabling an account bumps
-// token_version and revokes every refresh token, so both token kinds die at once.
+// token_version for development; OIDC checks account state and IdP MFA.
 
 app.MapPost("/accounts", async (HttpContext ctx) =>
 {
@@ -339,12 +380,25 @@ app.MapPost("/accounts", async (HttpContext ctx) =>
     return Results.Json(new { accountId, role, promoterId, traceId }, statusCode: 201);
 });
 
+app.MapPost("/identity/admissions", async (HttpContext ctx) =>
+{
+    // Edge cannot use X-Account-Id as proof of an external identity. Payments
+    // validates the bearer signature, claims and current database account,
+    // then returns only the subject needed to bind an inventory admission.
+    await using var conn = await Open();
+    var (account, failure) = await Authenticate(ctx, conn);
+    if (failure is not null) return failure;
+    if (account!.Role != "buyer")
+        return Results.Json(new { code = "forbidden", message = "buyer role required", traceId = TraceId(ctx) }, statusCode: 403);
+    return Results.Ok(new { accountId = account.AccountId });
+});
+
 app.MapPost("/internal/buyer-token", async (HttpContext ctx) =>
 {
     var traceId = TraceId(ctx);
-    if (Environment.GetEnvironmentVariable("DEV_BUYER_IDENTITY_ENABLED") != "1")
+    if (oidc.Enabled || Environment.GetEnvironmentVariable("DEV_BUYER_IDENTITY_ENABLED") != "1")
         return Results.Json(new { code = "not_found", message = "not found", traceId }, statusCode: 404);
-    if (!FixedTimeEquals(ctx.Request.Headers["X-Security-Event-Key"].ToString(), securityEventKey))
+    if (!FixedTimeEquals(ctx.Request.Headers["X-Admin-Key"].ToString(), adminKey))
         return Results.Json(new { code = "unauthorized", message = "internal key required", traceId }, statusCode: 401);
     var accountId = ctx.Request.Headers["X-Account-Id"].ToString().Trim();
     if (accountId.Length is < 1 or > 200)
@@ -371,6 +425,8 @@ app.MapPost("/internal/buyer-token", async (HttpContext ctx) =>
 app.MapPost("/auth/token", async (HttpContext ctx) =>
 {
     var traceId = TraceId(ctx);
+    if (oidc.Enabled)
+        return Results.Json(new { code = "not_found", message = "not found", traceId }, statusCode: 404);
     string accountId;
     string? countryCode = ctx.Request.Headers["X-Country-Code"].ToString();
     try
@@ -406,6 +462,8 @@ app.MapPost("/auth/token", async (HttpContext ctx) =>
 app.MapPost("/auth/refresh", async (HttpContext ctx) =>
 {
     var traceId = TraceId(ctx);
+    if (oidc.Enabled)
+        return Results.Json(new { code = "not_found", message = "not found", traceId }, statusCode: 404);
     string refreshToken;
     try
     {
@@ -599,6 +657,15 @@ app.MapPost("/charges", async (HttpContext ctx) =>
     var currency = root.TryGetProperty("currency", out var c) ? c.GetString() ?? "" : "";
     if (holdId == "" || amount <= 0 || currency is not ("IDR" or "USD" or "EUR"))
         return Results.Json(new { code = "bad_request", message = "holdId, amountMinor, currency required", traceId }, statusCode: 400);
+    if (oidc.Enabled)
+    {
+        // Inventory accepts UUID case variants; lock, hash, persist, and proxy one
+        // canonical spelling so they cannot become different purchases in payments.
+        if (!Guid.TryParse(holdId, out var parsedHoldId))
+            return Results.Json(new { code = "not_found", message = "unknown hold", traceId }, statusCode: 404);
+        holdId = parsedHoldId.ToString();
+    }
+    // Inventory ownership/price is checked after idempotent replay lookup.
     var hash = Sha256(accountId + "\n" + holdId + "\n" + amount + "\n" + currency);
     Activity.Current?.SetTag("hold_id", holdId).SetTag("account_id", accountId);
 
@@ -624,6 +691,21 @@ app.MapPost("/charges", async (HttpContext ctx) =>
                 return Results.Json(new { code = "idempotency_conflict", message = "same key with different payload", traceId }, statusCode: 409);
             return Results.Content(body, "application/json", Encoding.UTF8, status);
         }
+    }
+
+    if (oidc.Enabled)
+    {
+        // Serialize different keys for the same hold as well as a key replay.
+        // No new uniqueness migration is imposed on existing development data.
+        await using var holdGate = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended(@k, 1))", conn, tx);
+        holdGate.Parameters.AddWithValue("k", $"POST /charges:hold:{holdId}");
+        await holdGate.ExecuteNonQueryAsync();
+        var denied = await AuthorizeOidcHold(ctx, holdId, accountId, amount, currency);
+        if (denied is not null) return denied;
+        await using var prior = new NpgsqlCommand("SELECT 1 FROM charges WHERE hold_id = @h LIMIT 1", conn, tx);
+        prior.Parameters.AddWithValue("h", holdId);
+        if (await prior.ExecuteScalarAsync() is not null)
+            return Results.Json(new { code = "hold_already_charged", message = "hold has already been charged", traceId }, statusCode: 409);
     }
 
     var chargeId = Uuid7();
@@ -692,6 +774,47 @@ app.MapPost("/charges", async (HttpContext ctx) =>
         await SyncInventory(inventoryFactory, "POST", $"/holds/{holdId}/release", $"charge-release-{chargeId}", sagaLogger);
     return Results.Content(responseJson, "application/json", Encoding.UTF8, statusCode);
 });
+
+// Inventory authenticates this service-to-service lookup separately from the
+// buyer bearer. Development preserves its original charge flow; external OIDC
+// never falls back when inventory, its key, or its response is unavailable.
+async Task<IResult?> AuthorizeOidcHold(HttpContext ctx, string holdId, string accountId, long amount, string currency)
+{
+    if (!Guid.TryParse(holdId, out _))
+        return Results.Json(new { code = "not_found", message = "unknown hold", traceId = TraceId(ctx) }, statusCode: 404);
+    var client = ctx.RequestServices.GetRequiredService<IHttpClientFactory>().CreateClient("inventory");
+    using var req = new HttpRequestMessage(HttpMethod.Get, $"/internal/holds/{Uri.EscapeDataString(holdId)}/payment-context");
+    req.Headers.Add("X-Inventory-Charge-Key", inventoryChargeKey);
+    try
+    {
+        using var res = await client.SendAsync(req);
+        if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
+            return Results.Json(new { code = "not_found", message = "unknown hold", traceId = TraceId(ctx) }, statusCode: 404);
+        if (res.StatusCode == System.Net.HttpStatusCode.Gone)
+            return Results.Json(new { code = "hold_expired", message = "hold has expired", traceId = TraceId(ctx) }, statusCode: 410);
+        if (res.StatusCode == System.Net.HttpStatusCode.Conflict)
+            return Results.Json(new { code = "invalid_hold_state", message = "hold is not available for payment", traceId = TraceId(ctx) }, statusCode: 409);
+        if (!res.IsSuccessStatusCode || res.Content.Headers.ContentLength > 16 * 1024)
+            return Results.Json(new { code = "inventory_unavailable", message = "could not authorize hold", traceId = TraceId(ctx) }, statusCode: 503);
+        using var payload = await JsonDocument.ParseAsync(await res.Content.ReadAsStreamAsync());
+        var h = payload.RootElement;
+        var owner = h.GetProperty("accountId").GetString();
+        if (!string.Equals(owner, accountId, StringComparison.Ordinal))
+            return Results.Json(new { code = "hold_owner_mismatch", message = "hold belongs to another buyer", traceId = TraceId(ctx) }, statusCode: 403);
+        var expected = checked(h.GetProperty("quantity").GetInt64() * h.GetProperty("priceMinor").GetInt64());
+        if (expected <= 0 || expected != amount)
+            return Results.Json(new { code = "amount_mismatch", message = "amount does not match the hold", traceId = TraceId(ctx) }, statusCode: 400);
+        if (!string.Equals(currency, "IDR", StringComparison.Ordinal))
+            return Results.Json(new { code = "currency_mismatch", message = "OIDC hold prices are in IDR", traceId = TraceId(ctx) }, statusCode: 400);
+        return null;
+    }
+    catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException or OverflowException or FormatException)
+    {
+        var logger = ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("payments.inventory-authorization");
+        logger.LogWarning(ex, "inventory payment authorization failed for trace {TraceId}", TraceId(ctx));
+        return Results.Json(new { code = "inventory_unavailable", message = "could not authorize hold", traceId = TraceId(ctx) }, statusCode: 503);
+    }
+}
 
 // Calls inventory's confirm/release endpoint with a deterministic
 // idempotency key. Any non-5xx answer (200/204/404/409) is final; 5xx and

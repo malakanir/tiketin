@@ -11,6 +11,8 @@ paths:
   /charges:
     post:
       summary: Charge for a hold as the authenticated buyer
+      description: Subject ownership comes from the database-bound token and is validated against inventory. For OIDC, amount, currency and hold state are checked against inventory. A repeated hold under another idempotency key conflicts; exact replay returns the original result even after inventory marks the hold SOLD.
+
       security: [ { bearerAuth: [] } ]
       parameters:
         - name: Idempotency-Key
@@ -31,15 +33,37 @@ paths:
       responses:
         '201': { description: Charged }
         '401': { description: Missing, invalid, or revoked buyer token }
-        '403': { description: The token subject is not a buyer }
+        '403': { description: Not a buyer, or the hold belongs to another buyer }
         '402': { description: Declined }
-        '409': { description: Duplicate idempotency key with different payload }
+        '400': { description: Invalid field or amount different from the authoritative inventory price }
+        '409': { description: Different payload for this key, an already charged hold, or an invalid inventory hold state }
+        '410': { description: Expired OIDC hold }
+        '503': { description: Could not validate OIDC hold ownership or price with inventory }
+
+  /identity/admissions:
+    post:
+      summary: Bind a validated external subject to inventory admission
+      description: Internal edge-to-payments operation. Forwards the external bearer, not an X-Account-Id authority. Returns the existing buyer database subject after full OIDC validation. Edge protects its public internal path and OIDC buyer admission requires this validated subject.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Buyer account subject
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accountId]
+                properties:
+                  accountId: { type: string }
+        '401': { description: Missing, invalid or unbound external token }
+        '403': { description: Not an active buyer identity }
+        '404': { description: Unavailable in development mode }
 
   /auth/token:
     post:
-      summary: Exchange an account id for tokens; staff may supply an optional countryCode for impossible-travel detection
+      summary: Exchange an account id for tokens (development only)
       description: >
-        Bootstrapped accounts only. Returns a 15-minute HS256 access token scoped
+        Unavailable in OIDC mode. Bootstrapped accounts only. Returns a 15-minute HS256 access token scoped
         to `payments` (iss `ticketing-payments`, aud `payments`, svc `payments`)
         and an opaque rotating refresh token stored hashed. Disabled accounts
         get 403 account_disabled.
@@ -70,9 +94,9 @@ paths:
 
   /auth/refresh:
     post:
-      summary: Rotate a refresh token
+      summary: Rotate a refresh token (development only)
       description: >
-        Marks the presented refresh token revoked and issues a new pair. Reusing
+        Unavailable in OIDC mode. Marks the presented refresh token revoked and issues a new pair. Reusing
         an already-rotated token returns 401 and revokes the account's token family.
       requestBody:
         required: true
@@ -90,7 +114,7 @@ paths:
   /accounts:
     post:
       summary: Bootstrap an account (admin only)
-      description: Requires `X-Admin-Key` (env `PAYMENTS_ADMIN_KEY`) or an admin bearer token.
+      description: Requires `X-Admin-Key` only in development mode, or an admin bearer token. OIDC admins need MFA.
       security: [{ adminKey: [] }, { bearerAuth: [] }]
       requestBody:
         required: true
@@ -109,8 +133,8 @@ paths:
 
   /accounts/{accountId}/disable:
     post:
-      summary: Disable an account and revoke all its tokens (admin only)
-      description: Sets disabled=true, bumps token_version, revokes refresh tokens and writes an audit row.
+      summary: Disable an account (admin only)
+      description: Sets disabled=true. External OIDC sessions are managed at the IdP; disabled accounts are still rejected immediately. Revokes development refresh tokens.
       security: [{ adminKey: [] }, { bearerAuth: [] }]
       parameters:
         - name: accountId

@@ -32,6 +32,7 @@ public class InventoryController {
     private final TransactionTemplate tx;
     private final ObjectMapper json;
     private final String admissionSecret;
+    private final String chargeKey;
     private final int holdTtlSeconds;
 
     public InventoryController(
@@ -40,12 +41,14 @@ public class InventoryController {
             TransactionTemplate tx,
             ObjectMapper json,
             @Value("${app.admission-secret}") String admissionSecret,
+            @Value("${app.charge-key}") String chargeKey,
             @Value("${app.hold-ttl-seconds}") int holdTtlSeconds) {
         this.jdbc = jdbc;
         this.redis = redis;
         this.tx = tx;
         this.json = json;
         this.admissionSecret = admissionSecret;
+        this.chargeKey = chargeKey;
         this.holdTtlSeconds = holdTtlSeconds;
     }
 
@@ -229,6 +232,35 @@ public class InventoryController {
         }
     }
 
+    // Only payments may resolve this context. It is routed as /inventory/internal/*
+    // by edge only to return 404; public hold ownership is never exposed there.
+    @GetMapping("/internal/holds/{holdId}/payment-context")
+    public ResponseEntity<?> paymentContext(@PathVariable UUID holdId,
+                                            @RequestHeader(value = "X-Inventory-Charge-Key", required = false) String suppliedKey,
+                                            @RequestAttribute(value = "traceId", required = false) String traceId) {
+        if (!ChargeAuthorization.keyMatches(chargeKey, suppliedKey)) {
+            return error(401, "unauthorized", "valid inventory service credential required", traceId);
+        }
+        List<Map<String, Object>> rows = jdbc.query(
+                "SELECT h.account_id, h.quantity, h.state, h.expires_at, c.price_minor FROM holds h " +
+                        "JOIN section_capacity c ON c.event_id = h.event_id AND c.section_id = h.section_id WHERE h.hold_id = ?",
+                (rs, n) -> Map.of("accountId", rs.getString("account_id"), "quantity", rs.getInt("quantity"),
+                        "priceMinor", rs.getLong("price_minor"), "state", rs.getString("state"),
+                        "expiresAt", rs.getTimestamp("expires_at").toInstant()), holdId);
+        if (rows.isEmpty()) return error(404, "not_found", "unknown hold", traceId);
+        Map<String, Object> hold = rows.get(0);
+        String state = (String) hold.get("state");
+        if (state.equals("HELD") && ((Instant) hold.get("expiresAt")).isBefore(Instant.now())) {
+            return error(410, "hold_expired", "hold has expired", traceId);
+        }
+        // SOLD is allowed so an idempotent replay can complete its existing
+        // charge lookup. A second charge is stopped by payments' hold lock.
+        if (!state.equals("HELD") && !state.equals("SOLD")) {
+            return error(409, "invalid_hold_state", "hold is not available for payment", traceId);
+        }
+        return ResponseEntity.ok(Map.of("accountId", hold.get("accountId"), "quantity", hold.get("quantity"),
+                "priceMinor", hold.get("priceMinor")));
+    }
     @PostMapping("/holds/{holdId}/confirm")
     public ResponseEntity<?> confirm(@PathVariable UUID holdId,
                                      @RequestHeader(value = "Idempotency-Key", required = false) String idemKey,

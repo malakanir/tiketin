@@ -45,6 +45,9 @@ main { display: grid; grid-template-columns: 280px 1fr; gap: 20px; align-items: 
 }
 .panel h2 { margin: 0 0 14px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
 
+.identity { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border); }
+.identity button { margin: 6px 8px 0 0; }
+
 .events { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .link {
   width: 100%;
