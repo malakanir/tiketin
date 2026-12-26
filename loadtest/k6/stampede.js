@@ -8,7 +8,8 @@ import { uuidv4 } from 'https://jslib.k6.io/k6-utils/1.4.0/index.js';
 const BASE = __ENV.EDGE_URL || 'http://localhost:8000';
 const EVENT_ID = __ENV.EVENT_ID || 'evt_loadtest';
 const SECTION_ID = __ENV.SECTION_ID || 'ga-main';
-const QUANTITY = Number(__ENV.QUANTITY || 1);
+// ADR quantity is fixed: each successful hold allocates two GA seats.
+const QUANTITY = 2;
 
 const acqSuccess = new Rate('acq_success');
 const acqConflict = new Rate('acq_conflict');

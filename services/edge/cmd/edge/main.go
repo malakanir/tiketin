@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -69,6 +68,18 @@ func main() {
 		log.Fatalf("rate limiter: %v", err)
 	}
 	defer limiter.Close()
+
+	releasesPerBand, err := strconv.ParseInt(env("ADMISSION_RELEASES_PER_BAND", "1000"), 10, 64)
+	if err != nil || releasesPerBand < 1 {
+		log.Fatalf("invalid ADMISSION_RELEASES_PER_BAND: %q", os.Getenv("ADMISSION_RELEASES_PER_BAND"))
+	}
+	// Keep grants at least one full band beyond the token lifetime so a retry
+	// after an edge restart cannot lose its previously approved admission.
+	queue, err := admission.NewQueue(redisURL, releasesPerBand, ttl+admission.BandSeconds*time.Second)
+	if err != nil {
+		log.Fatalf("admission queue: %v", err)
+	}
+	defer queue.Close()
 
 	pollMs, err := strconv.ParseInt(env("AVAILABILITY_POLL_MS", "2000"), 10, 64)
 	if err != nil || pollMs < 10 {
@@ -146,64 +157,10 @@ func main() {
 		return c.JSON(fiber.Map{"status": "ok", "service": "edge"})
 	})
 
-	admissionHandler := func(c *fiber.Ctx) error {
-		eventID := c.Query("eventId")
-		if eventID == "" {
-			eventID = c.Query("event_id")
-		}
-		if eventID == "" {
-			return writeError(c, fiber.StatusBadRequest, "bad_request", "eventId query parameter is required")
-		}
-		accountID := c.Get("X-Account-Id")
-		if accountID == "" {
-			accountID = c.Query("accountId")
-		}
-		if accountID == "" {
-			accountID = "anonymous"
-		}
-		paymentToken := ""
-		if authorization := c.Get("Authorization"); strings.TrimSpace(authorization) != "" {
-			verifiedAccount, identityErr := buyerTokens.AuthorizeAdmission(c.UserContext(), authorization)
-			if identityErr != nil {
-				var rejected *buyer.IdentityRejected
-				if errors.As(identityErr, &rejected) {
-					return writeError(c, rejected.Status, "buyer_authentication_required", "valid buyer bearer token required")
-				}
-				return writeError(c, fiber.StatusServiceUnavailable, "identity_unavailable", "buyer identity unavailable")
-			}
-			// The canonical subject came from payments, not an admitted X-Account-Id.
-			accountID = verifiedAccount
-		} else {
-			// OIDC never falls back to the development identity bootstrap,
-			// including when its old development flag is left enabled.
-			if oidcEnabled {
-				return writeError(c, fiber.StatusUnauthorized, "buyer_authentication_required", "valid buyer bearer token required")
-			}
-			var buyerErr error
-			paymentToken, buyerErr = buyerTokens.Issue(c.UserContext(), accountID)
-			if buyerErr != nil {
-				return writeError(c, fiber.StatusServiceUnavailable, "identity_unavailable", "buyer identity unavailable")
-			}
-		}
-		token, claims, err := admission.Issue(secret, eventID, accountID, time.Now(), ttl)
-		if err != nil {
-			return writeError(c, fiber.StatusInternalServerError, "internal_error", "could not issue admission token")
-		}
-		oteltrace.SpanFromContext(c.UserContext()).SetAttributes(
-			attribute.String("event_id", eventID),
-			attribute.String("account_id", accountID),
-			attribute.Int64("admission.band", claims.Band),
-		)
-		return c.JSON(fiber.Map{
-			"token":        token,
-			"paymentToken": paymentToken,
-			"eventId":      claims.EventID,
-			"band":         claims.Band,
-			"expiresAt":    time.Unix(claims.Exp, 0).UTC().Format(time.RFC3339),
-		})
-	}
-	app.Get("/admission", admissionHandler)
-	app.Post("/admission", admissionHandler)
+	admissions := newAdmissionEndpoint(secret, ttl, oidcEnabled, buyerTokens, queue)
+	app.Get("/admission/status", admissions.status)
+	app.Get("/admission", admissions.admit)
+	app.Post("/admission", admissions.admit)
 
 	// WebSocket availability: the edge polls inventory once per event and
 	// broadcasts each snapshot to every subscriber of that event (ADR-0001).
