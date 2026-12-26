@@ -51,7 +51,13 @@ Publishing writes a `catalog.event.published` row. Relay it:
 .\.venv\Scripts\python manage.py relay_outbox        # drains pending rows
 ```
 
-With `NATS_URL` unset, rows are logged and marked published, with a warning on stderr — that is a deliberate local-dev shortcut, not a delivery guarantee. Set `NATS_URL=nats://localhost:4222` to publish for real.
+With real JetStream configured, `relay_outbox` creates/binds `CATALOG_EVENTS`
+(`catalog.>`), awaits each PubAck, then marks only that row published. It uses a
+bounded reconnect policy. With `NATS_URL` unset it fails and leaves every row
+pending; there is deliberately no log-and-discard shortcut. Use `--follow` for a
+continuous supervised relay that catches up after an outage, or schedule the
+default one-batch command. See `docs/adr/0015-outbox-relay.md` for configuration
+and tested crash/retry semantics.
 
 ## Known stubs
 

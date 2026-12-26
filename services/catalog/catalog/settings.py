@@ -97,6 +97,14 @@ REST_FRAMEWORK = {
 PROMOTER_API_KEY = os.environ.get("PROMOTER_API_KEY", "dev-promoter-key")
 
 NATS_URL = os.environ.get("NATS_URL", "")
+NATS_CONNECT_TIMEOUT_SECONDS = float(os.environ.get("NATS_CONNECT_TIMEOUT_SECONDS", "5"))
+NATS_PUBLISH_TIMEOUT_SECONDS = float(os.environ.get("NATS_PUBLISH_TIMEOUT_SECONDS", "10"))
+NATS_RECONNECT_WAIT_SECONDS = float(os.environ.get("NATS_RECONNECT_WAIT_SECONDS", "1"))
+# Never accept the nats-py infinite -1 default silently.
+NATS_MAX_RECONNECT_ATTEMPTS = max(1, int(os.environ.get("NATS_MAX_RECONNECT_ATTEMPTS", "30")))
+NATS_DUPLICATE_WINDOW_SECONDS = max(
+    1, int(os.environ.get("NATS_DUPLICATE_WINDOW_SECONDS", "120"))
+)
 
 LOGGING = {
     "version": 1,
