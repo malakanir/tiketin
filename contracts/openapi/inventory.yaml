@@ -104,6 +104,36 @@ paths:
         '503':
           description: Inventory cache unavailable — fail closed
 
+  /holds/{holdId}/extend:
+    post:
+      summary: Extend a live hold once by exactly 300 seconds
+      description: >
+        Idempotent on Idempotency-Key. The key replays the stored status and body,
+        including business errors. Only an unexpired HELD hold can be extended;
+        extension does not change sold, held, or available capacity counters.
+      parameters:
+        - $ref: '#/components/parameters/HoldId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Hold expiry advanced by 300 seconds
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Hold' }
+        '400': { description: Missing Idempotency-Key }
+        '404': { description: Unknown hold }
+        '409':
+          description: Hold was already extended (already_extended) or is not HELD (invalid_state)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '410':
+          description: Hold expired; code is hold_expired and expired holds are never revived
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503': { description: Redis is unavailable or its hold TTL already expired; database extension is rolled back }
+
   /holds/{holdId}/confirm:
     post:
       summary: Confirm a hold after successful payment
@@ -116,7 +146,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Hold' }
-        '409': { description: Hold expired or already consumed }
+        '409': { description: Hold already consumed }
         '410': { description: Hold expired }
 
   /holds/{holdId}/release:
@@ -127,7 +157,10 @@ paths:
         - $ref: '#/components/parameters/IdempotencyKey'
       responses:
         '204': { description: Released }
+        '404': { description: Unknown hold }
         '409': { description: Already sold }
+        '410': { description: Hold expired; code is hold_expired }
+
 
 components:
   securitySchemes:
@@ -163,6 +196,12 @@ components:
         sectionId: { type: string }
         quantity: { type: integer }
         expiresAt: { type: string, format: date-time }
+        extensionCount:
+          type: integer
+          minimum: 0
+          maximum: 1
+          description: Number of successful 300-second extensions; present on mutation responses
+        serverTime: { type: string, format: date-time }
     Error:
       type: object
       properties:

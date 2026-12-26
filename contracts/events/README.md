@@ -35,6 +35,7 @@ Every message on the bus uses the same envelope. The envelope is transport-agnos
 | Type | v | When | Key fields |
 |---|---|---|---|
 | `inventory.hold.created` | 1 | Hold acquired | `hold_id`, `event_id`, `section_id`, `quantity`, `expires_at` |
+| `inventory.hold.extended` | 1 | Unexpired HELD hold extended once by 300 seconds | `hold_id`, `event_id`, `section_id`, `previous_expires_at`, `expires_at`, `extension_seconds` |
 | `inventory.hold.expired` | 1 | TTL sweeper or Redis expiry | `hold_id`, `reason` |
 | `inventory.hold.released` | 1 | Buyer cancel or payment failure | `hold_id`, `reason` |
 | `inventory.seat.sold` | 1 | Payment confirmed, hold → SOLD | `hold_id`, `seat_ids[]`, `account_id` |

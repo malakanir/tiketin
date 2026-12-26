@@ -59,3 +59,4 @@ Links, source material, prior art.
 | [0009](0009-observability.md) | Observability and trace propagation | Accepted |
 | [0010](0010-load-test-acceptance.md) | Load test acceptance criteria | Accepted |
 | [0011](0011-frontend-react.md) | Frontend stack: Vite + React + TypeScript | Accepted |
+| [0013](0013-hold-lifecycle-implementation-evidence.md) | Hold lifecycle implementation evidence | Accepted; supplements ADR-0004 |

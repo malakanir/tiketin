@@ -19,6 +19,8 @@ import java.util.*;
 
 @RestController
 public class InventoryController {
+    static final int HOLD_EXTENSION_SECONDS = 300;
+
     private static final DefaultRedisScript<Long> RESERVE = new DefaultRedisScript<>(
             "local cap = redis.call('GET', KEYS[1]) " +
             "if not cap then return -2 end " +
@@ -26,6 +28,14 @@ public class InventoryController {
             "redis.call('DECRBY', KEYS[1], ARGV[1]) " +
             "redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3]) " +
             "return 1", Long.class);
+
+    // Match the ledger hold id, refuse to revive an absent/expired key, and
+    // extend from the ledger's new absolute deadline in one Redis operation.
+    private static final DefaultRedisScript<Long> EXTEND = new DefaultRedisScript<>(
+            "local owner = redis.call('GET', KEYS[1]) " +
+            "if not owner then return 0 end " +
+            "if owner ~= ARGV[1] then return -1 end " +
+            "return redis.call('PEXPIRE', KEYS[1], ARGV[2])", Long.class);
 
     private final JdbcTemplate jdbc;
     private final StringRedisTemplate redis;
@@ -77,6 +87,9 @@ public class InventoryController {
         String eventId = body.path("eventId").asText("");
         if (eventId.isEmpty()) return error(400, "bad_request", "eventId is required", traceId);
         tx.executeWithoutResult(status -> {
+            // Clear stored idempotent responses before resetting this
+            // development fixture's holds. Audit history is retained.
+            jdbc.update("DELETE FROM hold_idempotency WHERE hold_id IN (SELECT hold_id FROM holds WHERE event_id = ?)", eventId);
             jdbc.update("DELETE FROM seat_allocation WHERE event_id = ?", eventId);
             jdbc.update("DELETE FROM holds WHERE event_id = ?", eventId);
             jdbc.update("DELETE FROM section_capacity WHERE event_id = ?", eventId);
@@ -138,27 +151,34 @@ public class InventoryController {
                 .setAttribute("event_id", eventId)
                 .setAttribute("account_id", req.accountId());
 
-        String hash = AdmissionToken.requestHash(eventId, req.accountId(), req.sectionId(),
+        String legacyHash = AdmissionToken.requestHash(eventId, req.accountId(), req.sectionId(),
                 String.valueOf(req.quantity()), req.seatIds() == null ? "" : String.join(",", req.seatIds()));
+        String hash = AdmissionToken.requestHash("acquire", eventId, req.accountId(), req.sectionId(),
+                String.valueOf(req.quantity()), req.seatIds() == null ? "" : String.join(",", req.seatIds()));
+        ResponseEntity<?> replay = replay(idemKey, "acquire", hash, traceId);
+        if (replay != null) return replay;
 
+        // Backward-compatible replay for rows created before hold_idempotency.
         List<Map<String, Object>> existing = jdbc.query(
-                "SELECT hold_id, state, expires_at, request_hash FROM holds WHERE idempotency_key = ?",
-                (rs, n) -> Map.of("holdId", rs.getObject("hold_id").toString(), "state", rs.getString("state"),
-                        "expiresAt", rs.getTimestamp("expires_at").toInstant().toString(),
-                        "requestHash", rs.getString("request_hash")), idemKey);
+                "SELECT hold_id, state, expires_at, event_id, section_id, quantity, request_hash FROM holds WHERE idempotency_key = ?",
+                this::holdSummary, idemKey);
         if (!existing.isEmpty()) {
-            Map<String, Object> row = existing.get(0);
-            if (!hash.equals(row.get("requestHash"))) return error(409, "idempotency_conflict", "same key with different payload", traceId);
-            return holdResponse(row);
+            if (!legacyHash.equals(existing.get(0).get("requestHash"))) {
+                return error(409, "idempotency_conflict", "same key with different payload", traceId);
+            }
+            return holdResponse(existing.get(0));
         }
 
         Integer capacity = jdbc.query("SELECT capacity FROM section_capacity WHERE event_id = ? AND section_id = ?",
                 rs -> rs.next() ? rs.getInt(1) : null, eventId, req.sectionId());
-        if (capacity == null) return error(404, "not_found", "unknown event or section", traceId);
+        if (capacity == null) return rememberDetached(idemKey, "acquire", hash, null,
+                error(404, "not_found", "unknown event or section", traceId), traceId);
 
         UUID holdId = Uuid7.next();
         Span.current().setAttribute("hold_id", holdId.toString());
-        Instant expiresAt = Instant.now().plusSeconds(holdTtlSeconds);
+        // PostgreSQL timestamps have microsecond precision. Return the same
+        // persisted deadline so extending it cannot round the public expiry.
+        Instant expiresAt = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS).plusSeconds(holdTtlSeconds);
 
         Long redisResult;
         try {
@@ -166,15 +186,25 @@ public class InventoryController {
                     List.of(capKey(eventId, req.sectionId()), "inv:hold:" + holdId),
                     String.valueOf(req.quantity()), holdId.toString(), String.valueOf(holdTtlSeconds));
         } catch (Exception e) {
-            return error(503, "cache_unavailable", "inventory cache unavailable", traceId);
+            return rememberDetached(idemKey, "acquire", hash, holdId,
+                    error(503, "cache_unavailable", "inventory cache unavailable", traceId), traceId);
         }
         if (redisResult == null || redisResult < 0) {
-            return error(503, "cache_unavailable", "inventory cache unavailable", traceId);
+            return rememberDetached(idemKey, "acquire", hash, holdId,
+                    error(503, "cache_unavailable", "inventory cache unavailable", traceId), traceId);
         }
-        if (redisResult == 0) return error(409, "sold_out", "not enough capacity", traceId);
+        if (redisResult == 0) return rememberDetached(idemKey, "acquire", hash, holdId,
+                error(409, "sold_out", "not enough capacity", traceId), traceId);
 
         try {
             return tx.execute(status -> {
+                // The unique idempotency key and live-capacity constraint stay
+                // in the same transaction. A racing loser compensates Redis.
+                ResponseEntity<?> racedReplay = replay(idemKey, "acquire", hash, traceId);
+                if (racedReplay != null) {
+                    compensateRedis(eventId, req.sectionId(), holdId, req.quantity());
+                    return racedReplay;
+                }
                 jdbc.update("INSERT INTO holds (hold_id, event_id, section_id, account_id, quantity, state, expires_at, idempotency_key, request_hash, trace_id) VALUES (?, ?, ?, ?, ?, 'HELD', ?, ?, ?, ?)",
                         holdId, eventId, req.sectionId(), req.accountId(), req.quantity(), Timestamp.from(expiresAt), idemKey, hash, traceId);
                 for (int i = 0; i < req.quantity(); i++) {
@@ -185,6 +215,7 @@ public class InventoryController {
                 int updated = jdbc.update("UPDATE section_capacity SET held = held + ? WHERE event_id = ? AND section_id = ? AND sold + held + ? <= capacity",
                         req.quantity(), eventId, req.sectionId(), req.quantity());
                 if (updated == 0) throw new CapacityGone();
+                audit(holdId, "AVAILABLE", "HELD", "acquired", traceId, Map.of());
                 outbox("inventory.hold.created", traceId, Map.of(
                         "hold_id", holdId.toString(), "event_id", eventId, "section_id", req.sectionId(),
                         "quantity", req.quantity(), "expires_at", expiresAt.toString()));
@@ -195,31 +226,51 @@ public class InventoryController {
                 hold.put("sectionId", req.sectionId());
                 hold.put("quantity", req.quantity());
                 hold.put("expiresAt", expiresAt.toString());
+                hold.put("extensionCount", 0);
                 hold.put("serverTime", Instant.now().toString());
-                return ResponseEntity.status(201).body(hold);
+                return remember(idemKey, "acquire", hash, holdId, ResponseEntity.status(201).body(hold));
             });
         } catch (CapacityGone e) {
             compensateRedis(eventId, req.sectionId(), holdId, req.quantity());
-            return error(409, "sold_out", "not enough capacity", traceId);
+            return rememberDetached(idemKey, "acquire", hash, holdId,
+                    error(409, "sold_out", "not enough capacity", traceId), traceId);
         } catch (Exception e) {
             compensateRedis(eventId, req.sectionId(), holdId, req.quantity());
-            List<Map<String, Object>> raced = jdbc.query(
-                    "SELECT hold_id, state, expires_at, request_hash FROM holds WHERE idempotency_key = ?",
-                    (rs, n) -> Map.of("holdId", rs.getObject("hold_id").toString(), "state", rs.getString("state"),
-                            "expiresAt", rs.getTimestamp("expires_at").toInstant().toString(),
-                            "requestHash", rs.getString("request_hash")), idemKey);
-            if (!raced.isEmpty() && hash.equals(raced.get(0).get("requestHash"))) return holdResponse(raced.get(0));
+            ResponseEntity<?> raced = replay(idemKey, "acquire", hash, traceId);
+            if (raced != null) return raced;
+            List<Map<String, Object>> legacy = jdbc.query(
+                    "SELECT hold_id, state, expires_at, event_id, section_id, quantity, request_hash FROM holds WHERE idempotency_key = ?",
+                    this::holdSummary, idemKey);
+            if (!legacy.isEmpty()) {
+                if (!legacyHash.equals(legacy.get(0).get("requestHash"))) {
+                    return error(409, "idempotency_conflict", "same key with different payload", traceId);
+                }
+                return holdResponse(legacy.get(0));
+            }
             return error(500, "internal_error", "could not persist hold", traceId);
         }
+    }
+
+    private Map<String, Object> holdSummary(java.sql.ResultSet rs, int n) throws java.sql.SQLException {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("holdId", rs.getObject("hold_id").toString());
+        row.put("state", rs.getString("state"));
+        row.put("expiresAt", rs.getTimestamp("expires_at").toInstant());
+        row.put("eventId", rs.getString("event_id"));
+        row.put("sectionId", rs.getString("section_id"));
+        row.put("quantity", rs.getInt("quantity"));
+        row.put("requestHash", rs.getString("request_hash"));
+        return row;
     }
 
     private ResponseEntity<?> holdResponse(Map<String, Object> row) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("holdId", row.get("holdId"));
         body.put("state", row.get("state"));
-        body.put("expiresAt", row.get("expiresAt"));
-        Object expires = row.get("expiresAt");
-        if (expires instanceof Instant instant) body.put("expiresAt", instant.toString());
+        body.put("eventId", row.get("eventId"));
+        body.put("sectionId", row.get("sectionId"));
+        body.put("quantity", row.get("quantity"));
+        body.put("expiresAt", row.get("expiresAt").toString());
         body.put("serverTime", Instant.now().toString());
         return ResponseEntity.status(201).body(body);
     }
@@ -250,7 +301,7 @@ public class InventoryController {
         if (rows.isEmpty()) return error(404, "not_found", "unknown hold", traceId);
         Map<String, Object> hold = rows.get(0);
         String state = (String) hold.get("state");
-        if (state.equals("HELD") && ((Instant) hold.get("expiresAt")).isBefore(Instant.now())) {
+        if (state.equals("EXPIRED") || (state.equals("HELD") && !((Instant) hold.get("expiresAt")).isAfter(Instant.now()))) {
             return error(410, "hold_expired", "hold has expired", traceId);
         }
         // SOLD is allowed so an idempotent replay can complete its existing
@@ -261,58 +312,117 @@ public class InventoryController {
         return ResponseEntity.ok(Map.of("accountId", hold.get("accountId"), "quantity", hold.get("quantity"),
                 "priceMinor", hold.get("priceMinor")));
     }
+
     @PostMapping("/holds/{holdId}/confirm")
     public ResponseEntity<?> confirm(@PathVariable UUID holdId,
                                      @RequestHeader(value = "Idempotency-Key", required = false) String idemKey,
                                      @RequestAttribute(value = "traceId", required = false) String traceId) {
         if (idemKey == null || idemKey.isBlank()) return error(400, "bad_request", "Idempotency-Key is required", traceId);
         Span.current().setAttribute("hold_id", holdId.toString());
-        return tx.execute(status -> {
-            List<Map<String, Object>> rows = jdbc.query(
-                    "SELECT hold_id, event_id, section_id, account_id, quantity, state, expires_at FROM holds WHERE hold_id = ? FOR UPDATE",
-                    (rs, n) -> {
-                        Map<String, Object> m = new LinkedHashMap<>();
-                        m.put("holdId", rs.getObject("hold_id").toString());
-                        m.put("eventId", rs.getString("event_id"));
-                        m.put("sectionId", rs.getString("section_id"));
-                        m.put("accountId", rs.getString("account_id"));
-                        m.put("quantity", rs.getInt("quantity"));
-                        m.put("state", rs.getString("state"));
-                        m.put("expiresAt", rs.getTimestamp("expires_at").toInstant());
-                        return m;
-                    }, holdId);
-            if (rows.isEmpty()) return error(404, "not_found", "unknown hold", traceId);
-            Map<String, Object> hold = rows.get(0);
-            String state = (String) hold.get("state");
-            int quantity = (int) hold.get("quantity");
-            String eventId = (String) hold.get("eventId");
-            String sectionId = (String) hold.get("sectionId");
-            if (state.equals("SOLD")) return holdDetail(hold);
-            if (state.equals("EXPIRED") || (state.equals("HELD") && ((Instant) hold.get("expiresAt")).isBefore(Instant.now()))) {
-                return error(410, "hold_expired", "hold has expired", traceId);
-            }
-            if (!state.equals("HELD")) return error(409, "invalid_state", "hold is " + state, traceId);
-            jdbc.update("UPDATE holds SET state = 'SOLD' WHERE hold_id = ?", holdId);
-            jdbc.update("UPDATE seat_allocation SET state = 'SOLD' WHERE hold_id = ?", holdId);
-            jdbc.update("UPDATE section_capacity SET held = held - ?, sold = sold + ? WHERE event_id = ? AND section_id = ?",
-                    quantity, quantity, eventId, sectionId);
-            outbox("inventory.seat.sold", traceId, Map.of("hold_id", holdId.toString(), "event_id", eventId,
-                    "section_id", sectionId, "quantity", quantity, "account_id", hold.get("accountId")));
-            hold.put("state", "SOLD");
-            return holdDetail(hold);
-        });
+        String hash = operationHash("confirm", holdId);
+        ResponseEntity<?> replay = replay(idemKey, "confirm", hash, traceId);
+        if (replay != null) return replay;
+        try {
+            return tx.execute(status -> {
+                List<Map<String, Object>> rows = jdbc.query(
+                        "SELECT hold_id, event_id, section_id, account_id, quantity, state, expires_at, extension_count FROM holds WHERE hold_id = ? FOR UPDATE",
+                        this::holdDetailRow, holdId);
+                if (rows.isEmpty()) return remember(idemKey, "confirm", hash, holdId,
+                        error(404, "not_found", "unknown hold", traceId));
+                Map<String, Object> hold = rows.get(0);
+                ResponseEntity<?> racedReplay = replay(idemKey, "confirm", hash, traceId);
+                if (racedReplay != null) return racedReplay;
+                String state = (String) hold.get("state");
+                if (isExpired(hold)) return remember(idemKey, "confirm", hash, holdId,
+                        error(410, "hold_expired", "hold has expired", traceId));
+                if (state.equals("SOLD")) return remember(idemKey, "confirm", hash, holdId, holdDetail(hold));
+                if (!state.equals("HELD")) return remember(idemKey, "confirm", hash, holdId,
+                        error(409, "invalid_state", "hold is " + state, traceId));
+                int updated = jdbc.update("UPDATE holds SET state = 'SOLD' WHERE hold_id = ? AND state = 'HELD'", holdId);
+                if (updated != 1) throw new IllegalStateException("hold state changed while locked");
+                jdbc.update("UPDATE seat_allocation SET state = 'SOLD' WHERE hold_id = ?", holdId);
+                int counters = jdbc.update("UPDATE section_capacity SET held = held - ?, sold = sold + ? " +
+                                "WHERE event_id = ? AND section_id = ? AND held >= ?",
+                        hold.get("quantity"), hold.get("quantity"), hold.get("eventId"), hold.get("sectionId"),
+                        hold.get("quantity"));
+                if (counters != 1) throw new IllegalStateException("invalid capacity transition");
+                audit(holdId, "HELD", "SOLD", "payment_confirmed", traceId, Map.of());
+                outbox("inventory.seat.sold", traceId, Map.of("hold_id", holdId.toString(), "event_id", hold.get("eventId"),
+                        "section_id", hold.get("sectionId"), "quantity", hold.get("quantity"), "account_id", hold.get("accountId")));
+                hold.put("state", "SOLD");
+                return remember(idemKey, "confirm", hash, holdId, holdDetail(hold));
+            });
+        } catch (Exception e) {
+            ResponseEntity<?> raced = replay(idemKey, "confirm", hash, traceId);
+            if (raced != null) return raced;
+            throw e;
+        }
     }
 
-    private ResponseEntity<?> holdDetail(Map<String, Object> hold) {
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("holdId", hold.get("holdId"));
-        body.put("state", hold.get("state"));
-        body.put("eventId", hold.get("eventId"));
-        body.put("sectionId", hold.get("sectionId"));
-        body.put("quantity", hold.get("quantity"));
-        body.put("expiresAt", hold.get("expiresAt").toString());
-        body.put("serverTime", Instant.now().toString());
-        return ResponseEntity.ok(body);
+    @PostMapping("/holds/{holdId}/extend")
+    public ResponseEntity<?> extend(@PathVariable UUID holdId,
+                                    @RequestHeader(value = "Idempotency-Key", required = false) String idemKey,
+                                    @RequestAttribute(value = "traceId", required = false) String traceId) {
+        if (idemKey == null || idemKey.isBlank()) return error(400, "bad_request", "Idempotency-Key is required", traceId);
+        Span.current().setAttribute("hold_id", holdId.toString());
+        String hash = operationHash("extend", holdId);
+        ResponseEntity<?> replay = replay(idemKey, "extend", hash, traceId);
+        if (replay != null) return replay;
+        try {
+            return tx.execute(status -> {
+                List<Map<String, Object>> rows = jdbc.query(
+                        "SELECT hold_id, event_id, section_id, account_id, quantity, state, expires_at, extension_count FROM holds WHERE hold_id = ? FOR UPDATE",
+                        this::holdDetailRow, holdId);
+                if (rows.isEmpty()) return remember(idemKey, "extend", hash, holdId,
+                        error(404, "not_found", "unknown hold", traceId));
+                Map<String, Object> hold = rows.get(0);
+                ResponseEntity<?> racedReplay = replay(idemKey, "extend", hash, traceId);
+                if (racedReplay != null) return racedReplay;
+                String state = (String) hold.get("state");
+                if (isExpired(hold)) return remember(idemKey, "extend", hash, holdId,
+                        error(410, "hold_expired", "hold has expired", traceId));
+                if (!state.equals("HELD")) return remember(idemKey, "extend", hash, holdId,
+                        error(409, "invalid_state", "hold is " + state, traceId));
+                if ((int) hold.get("extensionCount") != 0) return remember(idemKey, "extend", hash, holdId,
+                        error(409, "already_extended", "hold has already been extended", traceId));
+
+                Instant previousExpiry = (Instant) hold.get("expiresAt");
+                Instant expiresAt = previousExpiry.plusSeconds(HOLD_EXTENSION_SECONDS);
+                long ttlMillis = Math.max(1, expiresAt.toEpochMilli() - Instant.now().toEpochMilli());
+                Long extended;
+                try {
+                    extended = redis.execute(EXTEND, List.of("inv:hold:" + holdId), holdId.toString(), String.valueOf(ttlMillis));
+                } catch (Exception e) {
+                    throw new CacheUnavailable();
+                }
+                if (extended == null || extended != 1) throw new CacheUnavailable();
+
+                int updated = jdbc.update("UPDATE holds SET expires_at = ?, extension_count = extension_count + 1 " +
+                                "WHERE hold_id = ? AND state = 'HELD' AND extension_count = 0 AND expires_at = ?",
+                        Timestamp.from(expiresAt), holdId, Timestamp.from(previousExpiry));
+                if (updated != 1) throw new IllegalStateException("hold extension changed while locked");
+                jdbc.update("UPDATE seat_allocation SET expires_at = ? WHERE hold_id = ? AND state = 'HELD'",
+                        Timestamp.from(expiresAt), holdId);
+                hold.put("expiresAt", expiresAt);
+                hold.put("extensionCount", 1);
+                audit(holdId, "HELD", "HELD", "extended", traceId, Map.of(
+                        "previous_expires_at", previousExpiry.toString(), "expires_at", expiresAt.toString(),
+                        "extension_seconds", HOLD_EXTENSION_SECONDS));
+                outbox("inventory.hold.extended", traceId, Map.of(
+                        "hold_id", holdId.toString(), "event_id", hold.get("eventId"), "section_id", hold.get("sectionId"),
+                        "previous_expires_at", previousExpiry.toString(), "expires_at", expiresAt.toString(),
+                        "extension_seconds", HOLD_EXTENSION_SECONDS));
+                // Held/available/sold counters are deliberately untouched.
+                return remember(idemKey, "extend", hash, holdId, holdDetail(hold));
+            });
+        } catch (CacheUnavailable e) {
+            return rememberDetached(idemKey, "extend", hash, holdId,
+                    error(503, "cache_unavailable", "inventory cache unavailable or hold TTL has expired", traceId), traceId);
+        } catch (Exception e) {
+            ResponseEntity<?> raced = replay(idemKey, "extend", hash, traceId);
+            if (raced != null) return raced;
+            throw e;
+        }
     }
 
     @PostMapping("/holds/{holdId}/release")
@@ -321,38 +431,56 @@ public class InventoryController {
                                      @RequestAttribute(value = "traceId", required = false) String traceId) {
         if (idemKey == null || idemKey.isBlank()) return error(400, "bad_request", "Idempotency-Key is required", traceId);
         Span.current().setAttribute("hold_id", holdId.toString());
-        String outcome = tx.execute(status -> {
-            List<Map<String, Object>> rows = jdbc.query(
-                    "SELECT event_id, section_id, quantity, state FROM holds WHERE hold_id = ? FOR UPDATE",
-                    (rs, n) -> Map.of("eventId", rs.getString("event_id"), "sectionId", rs.getString("section_id"),
-                            "quantity", rs.getInt("quantity"), "state", rs.getString("state")), holdId);
-            if (rows.isEmpty()) return "missing";
-            Map<String, Object> hold = rows.get(0);
-            String state = (String) hold.get("state");
-            if (state.equals("SOLD")) return "sold";
-            // Already terminal: return without crediting Redis again below.
-            if (state.equals("RELEASED") || state.equals("EXPIRED")) return "noop";
-            int quantity = (int) hold.get("quantity");
-            jdbc.update("UPDATE holds SET state = 'RELEASED' WHERE hold_id = ?", holdId);
-            jdbc.update("UPDATE seat_allocation SET state = 'RELEASED' WHERE hold_id = ?", holdId);
-            jdbc.update("UPDATE section_capacity SET held = held - ? WHERE event_id = ? AND section_id = ?",
-                    quantity, hold.get("eventId"), hold.get("sectionId"));
-            outbox("inventory.hold.released", traceId, Map.of("hold_id", holdId.toString(), "reason", "buyer_request"));
-            return "released";
-        });
-        if ("missing".equals(outcome)) return error(404, "not_found", "unknown hold", traceId);
-        if ("sold".equals(outcome)) return error(409, "already_sold", "hold is already sold", traceId);
-        if ("noop".equals(outcome)) return ResponseEntity.noContent().build();
-        Map<String, Object> hold = jdbc.query("SELECT event_id, section_id, quantity FROM holds WHERE hold_id = ?",
-                rs -> rs.next() ? Map.of("eventId", rs.getString(1), "sectionId", rs.getString(2), "quantity", rs.getInt(3)) : Map.of(), holdId);
-        if (!hold.isEmpty()) {
-            try {
-                redis.opsForValue().increment(capKey((String) hold.get("eventId"), (String) hold.get("sectionId")), (Integer) hold.get("quantity"));
-                redis.delete("inv:hold:" + holdId);
-            } catch (Exception ignored) {
+        String hash = operationHash("release", holdId);
+        ResponseEntity<?> replay = replay(idemKey, "release", hash, traceId);
+        if (replay != null) return replay;
+        try {
+            ReleaseResult result = tx.execute(status -> {
+                List<Map<String, Object>> rows = jdbc.query(
+                        "SELECT hold_id, event_id, section_id, account_id, quantity, state, expires_at, extension_count FROM holds WHERE hold_id = ? FOR UPDATE",
+                        this::holdDetailRow, holdId);
+                if (rows.isEmpty()) return new ReleaseResult(null,
+                        remember(idemKey, "release", hash, holdId, error(404, "not_found", "unknown hold", traceId)));
+                Map<String, Object> hold = rows.get(0);
+                ResponseEntity<?> racedReplay = replay(idemKey, "release", hash, traceId);
+                if (racedReplay != null) return new ReleaseResult(null, racedReplay);
+                String state = (String) hold.get("state");
+                if (isExpired(hold)) return new ReleaseResult(null,
+                        remember(idemKey, "release", hash, holdId, error(410, "hold_expired", "hold has expired", traceId)));
+                if (state.equals("SOLD")) return new ReleaseResult(null,
+                        remember(idemKey, "release", hash, holdId, error(409, "already_sold", "hold is already sold", traceId)));
+                if (state.equals("RELEASED")) return new ReleaseResult(null,
+                        remember(idemKey, "release", hash, holdId, ResponseEntity.noContent().build()));
+                jdbc.update("UPDATE holds SET state = 'RELEASED' WHERE hold_id = ?", holdId);
+                jdbc.update("UPDATE seat_allocation SET state = 'RELEASED' WHERE hold_id = ?", holdId);
+                int updated = jdbc.update("UPDATE section_capacity SET held = held - ? WHERE event_id = ? AND section_id = ? AND held >= ?",
+                        hold.get("quantity"), hold.get("eventId"), hold.get("sectionId"), hold.get("quantity"));
+                if (updated != 1) throw new IllegalStateException("invalid capacity transition");
+                audit(holdId, "HELD", "RELEASED", "buyer_request", traceId, Map.of());
+                outbox("inventory.hold.released", traceId, Map.of("hold_id", holdId.toString(), "reason", "buyer_request"));
+                return new ReleaseResult(hold, remember(idemKey, "release", hash, holdId, ResponseEntity.noContent().build()));
+            });
+            if (result != null && result.hold() != null) {
+                // Replaying a stored 204 never executes this path, so Redis is
+                // credited exactly once for a given ledger transition.
+                compensationRedisRelease(result.hold());
             }
+            return result == null ? error(500, "internal_error", "could not release hold", traceId) : result.response();
+        } catch (Exception e) {
+            ResponseEntity<?> raced = replay(idemKey, "release", hash, traceId);
+            if (raced != null) return raced;
+            throw e;
         }
-        return ResponseEntity.noContent().build();
+    }
+
+    private record ReleaseResult(Map<String, Object> hold, ResponseEntity<?> response) {}
+
+    private void compensationRedisRelease(Map<String, Object> hold) {
+        try {
+            redis.opsForValue().increment(capKey((String) hold.get("eventId"), (String) hold.get("sectionId")), (Integer) hold.get("quantity"));
+            redis.delete("inv:hold:" + hold.get("holdId"));
+        } catch (Exception ignored) {
+        }
     }
 
     @Scheduled(fixedDelay = 10_000)
@@ -361,14 +489,19 @@ public class InventoryController {
             List<Map<String, Object>> expired = tx.execute(status -> {
                 List<Map<String, Object>> rows = jdbc.query(
                         "UPDATE holds SET state = 'EXPIRED' WHERE state = 'HELD' AND expires_at < now() " +
-                        "RETURNING hold_id, event_id, section_id, quantity",
+                        "RETURNING hold_id, event_id, section_id, account_id, quantity, trace_id",
                         (rs, n) -> Map.of("holdId", rs.getObject("hold_id").toString(), "eventId", rs.getString("event_id"),
-                                "sectionId", rs.getString("section_id"), "quantity", rs.getInt("quantity")));
+                                "sectionId", rs.getString("section_id"), "accountId", rs.getString("account_id"),
+                                "quantity", rs.getInt("quantity"), "traceId", Objects.requireNonNullElse(rs.getString("trace_id"), "")));
                 for (Map<String, Object> row : rows) {
-                    jdbc.update("UPDATE seat_allocation SET state = 'EXPIRED' WHERE hold_id = ?", UUID.fromString((String) row.get("holdId")));
-                    jdbc.update("UPDATE section_capacity SET held = held - ? WHERE event_id = ? AND section_id = ?",
-                            row.get("quantity"), row.get("eventId"), row.get("sectionId"));
-                    outbox("inventory.hold.expired", null, Map.of("hold_id", row.get("holdId"), "reason", "ttl"));
+                    UUID holdId = UUID.fromString((String) row.get("holdId"));
+                    jdbc.update("UPDATE seat_allocation SET state = 'EXPIRED' WHERE hold_id = ?", holdId);
+                    int updated = jdbc.update("UPDATE section_capacity SET held = held - ? WHERE event_id = ? AND section_id = ? AND held >= ?",
+                            row.get("quantity"), row.get("eventId"), row.get("sectionId"), row.get("quantity"));
+                    if (updated != 1) throw new IllegalStateException("invalid capacity transition");
+                    String traceId = ((String) row.get("traceId")).isEmpty() ? null : (String) row.get("traceId");
+                    audit(holdId, "HELD", "EXPIRED", "ttl", traceId, Map.of());
+                    outbox("inventory.hold.expired", traceId, Map.of("hold_id", row.get("holdId"), "reason", "ttl"));
                 }
                 return rows;
             });
@@ -382,6 +515,96 @@ public class InventoryController {
                 }
             }
         } catch (Exception ignored) {
+        }
+    }
+
+    private boolean isExpired(Map<String, Object> hold) {
+        String state = (String) hold.get("state");
+        return state.equals("EXPIRED") || (state.equals("HELD") && !((Instant) hold.get("expiresAt")).isAfter(Instant.now()));
+    }
+
+    private Map<String, Object> holdDetailRow(java.sql.ResultSet rs, int n) throws java.sql.SQLException {
+        Map<String, Object> hold = new LinkedHashMap<>();
+        hold.put("holdId", rs.getObject("hold_id").toString());
+        hold.put("eventId", rs.getString("event_id"));
+        hold.put("sectionId", rs.getString("section_id"));
+        hold.put("accountId", rs.getString("account_id"));
+        hold.put("quantity", rs.getInt("quantity"));
+        hold.put("state", rs.getString("state"));
+        hold.put("expiresAt", rs.getTimestamp("expires_at").toInstant());
+        hold.put("extensionCount", rs.getInt("extension_count"));
+        return hold;
+    }
+
+    private ResponseEntity<?> holdDetail(Map<String, Object> hold) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("holdId", hold.get("holdId"));
+        body.put("state", hold.get("state"));
+        body.put("eventId", hold.get("eventId"));
+        body.put("sectionId", hold.get("sectionId"));
+        body.put("quantity", hold.get("quantity"));
+        body.put("expiresAt", hold.get("expiresAt").toString());
+        body.put("extensionCount", hold.get("extensionCount"));
+        body.put("serverTime", Instant.now().toString());
+        return ResponseEntity.ok(body);
+    }
+
+    private String operationHash(String operation, UUID holdId) {
+        return AdmissionToken.requestHash(operation, holdId.toString());
+    }
+
+    private ResponseEntity<?> replay(String key, String operation, String hash, String traceId) {
+        List<Map<String, Object>> rows = jdbc.query(
+                "SELECT operation, request_hash, response_status, response_body FROM hold_idempotency WHERE idempotency_key = ?",
+                (rs, n) -> Map.of("operation", rs.getString("operation"), "requestHash", rs.getString("request_hash"),
+                        "status", rs.getInt("response_status"), "body", rs.getString("response_body")), key);
+        if (rows.isEmpty()) return null;
+        Map<String, Object> row = rows.get(0);
+        if (!operation.equals(row.get("operation")) || !hash.equals(row.get("requestHash"))) {
+            return error(409, "idempotency_conflict", "same key with different operation or payload", traceId);
+        }
+        try {
+            int status = (int) row.get("status");
+            JsonNode body = json.readTree((String) row.get("body"));
+            if (status == 204) return ResponseEntity.noContent().build();
+            return ResponseEntity.status(status).body(body);
+        } catch (Exception e) {
+            throw new IllegalStateException("stored idempotency response is invalid", e);
+        }
+    }
+
+    private ResponseEntity<?> remember(String key, String operation, String hash, UUID holdId, ResponseEntity<?> response) {
+        try {
+            jdbc.update("INSERT INTO hold_idempotency (hold_id, idempotency_key, operation, request_hash, response_status, response_body) " +
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                    holdId, key, operation, hash, response.getStatusCode().value(), json.writeValueAsString(response.getBody()));
+            return response;
+        } catch (Exception e) {
+            throw new IllegalStateException("idempotency response write failed", e);
+        }
+    }
+
+    private ResponseEntity<?> rememberDetached(String key, String operation, String hash, UUID holdId,
+                                               ResponseEntity<?> response, String traceId) {
+        try {
+            return tx.execute(status -> {
+                ResponseEntity<?> existing = replay(key, operation, hash, traceId);
+                return existing != null ? existing : remember(key, operation, hash, holdId, response);
+            });
+        } catch (Exception e) {
+            ResponseEntity<?> existing = replay(key, operation, hash, traceId);
+            if (existing != null) return existing;
+            throw e;
+        }
+    }
+
+    private void audit(UUID holdId, String fromState, String toState, String reason, String traceId, Map<String, Object> details) {
+        try {
+            jdbc.update("INSERT INTO seat_hold_events (id, hold_id, from_state, to_state, reason, trace_id, details) " +
+                            "VALUES (?, ?, ?, ?, ?, ?, ?::jsonb)",
+                    Uuid7.next(), holdId, fromState, toState, reason, traceId, json.writeValueAsString(details));
+        } catch (Exception e) {
+            throw new IllegalStateException("hold audit write failed", e);
         }
     }
 
@@ -403,4 +626,5 @@ public class InventoryController {
     }
 
     static class CapacityGone extends RuntimeException {}
+    static class CacheUnavailable extends RuntimeException {}
 }
