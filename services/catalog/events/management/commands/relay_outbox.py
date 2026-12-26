@@ -1,88 +1,62 @@
-"""Relay pending outbox rows to NATS (ADR-0005).
+"""Publish committed catalog outbox rows to durable JetStream (ADR-0005).
 
-Run on a timer or as a sidecar. Rows are marked published only after a
-successful flush, so a broker outage causes retries, not lost events.
+By default this drains one batch, making it suitable for a scheduler. A
+supervised ``--follow`` process keeps retrying and catches up after an outage.
 """
 
 from __future__ import annotations
 
-import asyncio
-import json
-import logging
+import time
 
-from django.conf import settings
-from django.core.management.base import BaseCommand
-from django.utils import timezone
+from django.core.management.base import BaseCommand, CommandError
 
-from events.models import OutboxEvent
-
-logger = logging.getLogger(__name__)
+from events.outbox_relay import drain_pending
 
 
 class Command(BaseCommand):
-    help = "Publish pending outbox events to NATS."
+    help = "Relay pending catalog outbox events to NATS JetStream."
 
     def add_arguments(self, parser):
         parser.add_argument("--limit", type=int, default=100)
+        parser.add_argument(
+            "--follow",
+            action="store_true",
+            help="Poll continuously after each batch instead of exiting.",
+        )
+        parser.add_argument(
+            "--poll-interval",
+            type=float,
+            default=1.0,
+            help="Idle/failure polling interval in seconds for --follow (default: 1).",
+        )
 
     def handle(self, *args, **options):
-        rows = list(
-            OutboxEvent.objects.filter(published_at__isnull=True).order_by("occurred_at")[
-                : options["limit"]
-            ]
-        )
-        if not rows:
-            self.stdout.write("outbox empty")
-            return
+        if options["limit"] < 1:
+            raise CommandError("--limit must be positive")
+        if options["poll_interval"] < 0:
+            raise CommandError("--poll-interval cannot be negative")
 
-        envelopes = [self._envelope(row) for row in rows]
+        try:
+            while True:
+                result = drain_pending(limit=options["limit"])
+                if result.published_count:
+                    self.stdout.write(
+                        self.style.SUCCESS(f"published {result.published_count} event(s)")
+                    )
+                elif result.error is None:
+                    self.stdout.write("outbox empty")
 
-        if not settings.NATS_URL:
-            # No broker configured. Marking them published keeps local runs from
-            # accumulating rows forever; the warning makes it impossible to
-            # mistake this for a real delivery (see ADR-0005 evidence section).
-            self.stderr.write(
-                self.style.WARNING(
-                    f"NATS_URL is unset — {len(rows)} event(s) logged, not delivered."
-                )
-            )
-            for envelope in envelopes:
-                logger.info("outbox type=%s id=%s", envelope["type"], envelope["id"])
-        else:
-            try:
-                self._publish_nats(envelopes)
-            except Exception as exc:  # pragma: no cover - needs a live broker
-                self.stderr.write(self.style.ERROR(f"NATS publish failed: {exc}"))
-                return
+                if result.error is not None:
+                    message = f"NATS publish failed; acknowledged rows were saved: {result.error}"
+                    self.stderr.write(self.style.ERROR(message))
+                    if not options["follow"]:
+                        raise CommandError(message) from result.error
+                elif result.published_count == options["limit"] and not options["follow"]:
+                    # One invocation is one batch, including when it is full.
+                    return
 
-        OutboxEvent.objects.filter(id__in=[row.id for row in rows]).update(
-            published_at=timezone.now()
-        )
-        self.stdout.write(self.style.SUCCESS(f"published {len(rows)} event(s)"))
-
-    @staticmethod
-    def _envelope(row: OutboxEvent) -> dict:
-        return {
-            "id": str(row.id),
-            "type": row.type,
-            "version": row.version,
-            "occurred_at": row.occurred_at.isoformat(),
-            "trace_id": row.trace_id or None,
-            "producer": "catalog",
-            "data": row.payload,
-        }
-
-    @staticmethod
-    def _publish_nats(envelopes: list[dict]) -> None:
-        import nats
-
-        async def send() -> None:
-            nc = await nats.connect(settings.NATS_URL)
-            try:
-                for envelope in envelopes:
-                    await nc.publish(envelope["type"], json.dumps(envelope).encode())
-                await nc.flush()
-            finally:
-                await nc.close()
-
-        asyncio.run(send())
+                if not options["follow"]:
+                    return
+                time.sleep(options["poll_interval"])
+        except KeyboardInterrupt:
+            self.stdout.write("relay stopped; unacknowledged rows remain pending")
